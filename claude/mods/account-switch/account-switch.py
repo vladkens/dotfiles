@@ -6,17 +6,21 @@
 
 """Switch the one Claude Code profile (~/.claude) between subscription accounts.
 
-Usage (prefix with `uv run --script account-switch.py`):
+Usage: claude-switch [COMMAND] (defaults to status)
   add NAME    save the account logged in now as NAME (log in with /login first, never /logout)
   add NAME --from DIR
               move the login of the profile in DIR (a CLAUDE_CONFIG_DIR) here as NAME; that
               profile is logged out without revoking, so close its sessions first
   use NAME    make NAME the login of every Claude session of the profile
+  rename OLD NEW
+              rename a saved account without changing its login or priority
   status      show remaining weekly and 5-hour limits, reset times and the live account
   measure     verify a session.measure hint against the live account's usage and switch
 
-Accounts are used in PRIORITY order: the first one until its 5-hour or weekly window reaches
-THRESHOLD percent, then the next one with room, and back once the first one's window resets.
+Names are arbitrary; accounts are used in the order they were first added. Saving an existing
+name only updates the same account's login; another account needs an unused name. The first
+account is used until its 5-hour or weekly window reaches THRESHOLD percent, then the next one
+with room, and back once the first one's window resets.
 If every account is above THRESHOLD, use the largest remaining reserve weighted by its plan.
 100 Pro units means a full Pro allowance; the weekly conversion is an estimate, not an API quota.
 Running sessions pick a switch up within about 30 s, when Claude Code's Keychain cache expires.
@@ -25,24 +29,25 @@ set it refuses.
 """
 
 import argparse
+import copy
 import fcntl
 import hashlib
 import json
 import math
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
 import unicodedata
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-PRIORITY = ("sw", "personal")
 # Percent of a window that counts as full: parallel agents can burn the last 10% between two
 # readings, and a switch takes about 30 s to reach every session.
 THRESHOLD = 90
@@ -58,7 +63,7 @@ BACKOFF_MAX = 30 * 60  # a longer Retry-After still takes precedence
 
 CLAUDE_DIR = Path.home() / ".claude"
 CONFIG = Path.home() / ".claude.json"
-STATE = CLAUDE_DIR / "account-switch.json"  # no secrets: usage, blocked windows and retry state
+STATE = CLAUDE_DIR / "account-switch.json"  # no secrets: account names, usage and retry state
 LIVE = "Claude Code-credentials"  # the Keychain item Claude Code reads its login from
 SAVED = "Claude Code-account-switch"  # one item per saved account, keyed by its name
 WINDOWS = ("five_hour", "seven_day")
@@ -103,7 +108,7 @@ def keychain_write(service: str, account: str, data: dict) -> None:
     # The way Claude Code writes its own item, so the item's access list stays the same.
     hexed = json.dumps(data, separators=(",", ":")).encode().hex()
     line = f'add-generic-password -U -a "{account}" -s "{service}" -X "{hexed}"\n'
-    if len(line) <= 4032:
+    if len(line) <= 4032 and re.fullmatch(r"[a-zA-Z0-9._-]+", account):
         args, stdin = ["security", "-i"], line
     else:
         args = ["security", "add-generic-password", "-U", "-a", account, "-s", service]
@@ -183,8 +188,14 @@ def login_locks(directory: Path | None = None, config: Path | None = None):
         yield
 
 
+def write_state(state: dict) -> None:
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2) + "\n")
+    os.replace(tmp, STATE)
+
+
 @contextmanager
-def state_lock(wait: bool = True):
+def state_lock(wait: bool = True, save: bool = True):
     """The script's own state, one process at a time; None without `wait` when it is busy."""
     with STATE.with_suffix(".lock").open("a") as f:
         try:
@@ -196,7 +207,8 @@ def state_lock(wait: bool = True):
         state = json.loads(STATE.read_text()) if STATE.exists() else {}
         yield state
 
-        STATE.write_text(json.dumps(state, indent=2) + "\n")
+        if save:
+            write_state(state)
 
 
 def config_account() -> dict | None:
@@ -228,9 +240,29 @@ def refresh_token(login: dict) -> str | None:
     return (login.get("claudeAiOauth") or {}).get("refreshToken")
 
 
-def saved_accounts() -> dict[str, dict]:
-    accounts = {name: keychain_read(SAVED, name) for name in PRIORITY}
-    return {name: data for name, data in accounts.items() if data}
+def account_name(value: str) -> str:
+    if not value.strip() or any(unicodedata.category(char).startswith("C") for char in value):
+        raise argparse.ArgumentTypeError(
+            "Account names must be nonempty and have no control characters"
+        )
+
+    return value
+
+
+def account_names(state: dict | None = None) -> list[str]:
+    if state is None:
+        state = json.loads(STATE.read_text()) if STATE.exists() else {}
+
+    return list(state.get("accounts", []))
+
+
+def saved_accounts(state: dict | None = None) -> dict[str, dict]:
+    accounts = {name: keychain_read(SAVED, name) for name in account_names(state)}
+    saved = {name: data for name, data in accounts.items() if data}
+    if state is not None:
+        state.setdefault("accounts", [])
+
+    return saved
 
 
 def owner(saved: dict[str, dict], account: dict | None) -> str | None:
@@ -239,7 +271,9 @@ def owner(saved: dict[str, dict], account: dict | None) -> str | None:
     )
 
 
-def switch(name: str, expected: tuple[dict, str] | None = None) -> bool:
+def switch(
+    name: str, expected: tuple[dict, str] | None = None, saved: dict[str, dict] | None = None
+) -> bool:
     """Switch unless already there or the expected login has changed."""
     with login_locks():
         user = keychain_user()
@@ -248,9 +282,12 @@ def switch(name: str, expected: tuple[dict, str] | None = None) -> bool:
         if expected and (not same_account(live, expected[0]) or access_token(item) != expected[1]):
             return False
 
-        saved = saved_accounts()
+        saved = saved_accounts() if saved is None else saved
         if name not in saved:
-            raise SystemExit(f"{name} is not saved; log in as it and run `add {name}`")
+            raise SystemExit(
+                f"{name} is not saved; log in as it and run "
+                f"`{shlex.join(['claude-switch', 'add', name])}`"
+            )
 
         current = owner(saved, live)
         if current == name:
@@ -258,12 +295,17 @@ def switch(name: str, expected: tuple[dict, str] | None = None) -> bool:
 
         token = refresh_token(item)
         if current is None or not token:
-            raise SystemExit("The live login is no saved account; save it with `add` first")
+            raise SystemExit(
+                "The live login is no saved account; save it with `claude-switch add NAME` first"
+            )
 
         # ~/.claude.json and the Keychain item must name the same account before its tokens
         # are kept: a token another saved account still holds means they disagree.
         if any(refresh_token(data["login"]) == token for n, data in saved.items() if n != current):
-            raise SystemExit("The live tokens are not the live account's; run /login and `add`")
+            raise SystemExit(
+                "The live tokens are not the live account's; "
+                "run /login and `claude-switch add NAME`"
+            )
 
         # The live item holds the latest refresh token of the current account: keep it.
         login = {key: item[key] for key in LOGIN_FIELDS if key in item}
@@ -351,14 +393,12 @@ def pick(
     else:
         full.pop(current, None)
 
-    free = [name for name in PRIORITY if name in saved and full_until(full.get(name, {})) <= now]
+    free = [name for name in saved if full_until(full.get(name, {})) <= now]
     if free:
         return free[0]
 
     scores = {
-        name: reserve((usage or {}).get(name, [])) * (weights or {}).get(name, 1)
-        for name in PRIORITY
-        if name in saved
+        name: reserve((usage or {}).get(name, [])) * (weights or {}).get(name, 1) for name in saved
     }
     best = max(scores, key=lambda name: (scores[name], name == current), default=current)
     if scores.get(best, 0) <= scores.get(current, 0) * RESERVE_MARGIN:
@@ -650,18 +690,38 @@ def cmd_add(args: argparse.Namespace) -> None:
     source = Path(os.path.abspath(os.path.expanduser(args.source))) if args.source else None
     service = profile_item(source) if source else LIVE
     config = source / ".claude.json" if source else CONFIG
-    with login_locks(source, config) if source else nullcontext():
+    with state_lock() as state, login_locks(source, config):
         item = keychain_read(service, user)
         account = json.loads(config.read_text()).get("oauthAccount") if config.exists() else None
         if not item or not refresh_token(item) or not account:
             raise SystemExit(f"No Claude login in {source or '~/.claude'}; run /login there first")
 
-        for name, data in saved_accounts().items():
+        saved = saved_accounts(state)
+        existing = saved.get(args.name) or keychain_read(SAVED, args.name)
+        if existing is not None and not same_account(existing.get("oauthAccount"), account):
+            raise SystemExit(
+                f"The name {args.name!r} already belongs to another account; it was not changed.\n"
+                "Choose an unused name for this login, or rename the saved account first:\n"
+                f"  {shlex.join(['claude-switch', 'rename', args.name, 'NEW_NAME'])}"
+            )
+
+        for name, data in saved.items():
             if name != args.name and same_account(data["oauthAccount"], account):
-                raise SystemExit(f"This login is already saved as {name}")
+                retry = ["claude-switch", "add", args.name]
+                if args.source:
+                    retry.extend(["--from", args.source])
+
+                raise SystemExit(
+                    f"This login is already saved as {name}.\n"
+                    "Open a Claude Code session for this profile, run /login and sign into "
+                    f"another account, then retry:\n  {shlex.join(retry)}"
+                )
 
         login = {key: item[key] for key in LOGIN_FIELDS if key in item}
         keychain_write(SAVED, args.name, {"login": login, "oauthAccount": account})
+        if args.name not in state["accounts"]:
+            state["accounts"].append(args.name)
+
         if source:
             # Two profiles refreshing one refresh token kill it: the old profile gives it up.
             keychain_delete(service, user)
@@ -670,9 +730,56 @@ def cmd_add(args: argparse.Namespace) -> None:
     print(f"Saved {account.get('emailAddress', 'the login')} as {args.name}{moved}")
 
 
+def cmd_rename(args: argparse.Namespace) -> None:
+    with state_lock(save=False) as state, login_locks():
+        names = account_names(state)
+        payload = keychain_read(SAVED, args.old) if args.old in names else None
+        if payload is None:
+            raise SystemExit(
+                f"{args.old!r} is not a saved account; run `claude-switch status` to list them"
+            )
+
+        if args.old == args.new:
+            print(f"Already named {args.old}")
+            return
+
+        if args.new in names or keychain_read(SAVED, args.new) is not None:
+            raise SystemExit(f"The name {args.new!r} is already in use; choose an unused name")
+
+        original = copy.deepcopy(state)
+        created = False
+        persisted = False
+        try:
+            # Keep the old entry until both the new credentials and registry are durable.
+            created = True
+            keychain_write(SAVED, args.new, payload)
+            state["accounts"] = [args.new if name == args.old else name for name in names]
+            for key in ("usage", "full"):
+                if args.old in state.get(key, {}):
+                    state[key][args.new] = state[key].pop(args.old)
+                elif key in state:
+                    state[key].pop(args.new, None)
+
+            write_state(state)
+            persisted = True
+            keychain_delete(SAVED, args.old)
+        except BaseException:
+            if created:
+                # A failed delete may already have removed the source; restore it first.
+                keychain_write(SAVED, args.old, payload)
+                if persisted:
+                    write_state(original)
+
+                keychain_delete(SAVED, args.new)
+
+            raise
+
+    print(f"Renamed {args.old} to {args.new}")
+
+
 def cmd_use(args: argparse.Namespace) -> None:
     with state_lock() as state:
-        if switch(args.name):
+        if switch(args.name, saved=saved_accounts(state)):
             state["switchedAt"] = time.time()
             print(f"Switched to {args.name}; running sessions follow within about 30 s")
         else:
@@ -680,22 +787,24 @@ def cmd_use(args: argparse.Namespace) -> None:
 
 
 def cmd_status(args: argparse.Namespace) -> None:
-    saved, errors = {}, {}
-    for name in PRIORITY:
-        try:
-            data = keychain_read(SAVED, name)
-            if data:
-                saved[name] = data
-        except (SystemExit, OSError, ValueError, subprocess.TimeoutExpired) as error:
-            errors[name] = str(error)
-
-    account = config_account() if CONFIG.exists() else None
-    live = owner(saved, account)
     with state_lock() as state:
+        saved, errors = {}, {}
+        names = account_names(state)
+        for name in names:
+            try:
+                data = keychain_read(SAVED, name)
+                if data:
+                    saved[name] = data
+            except (SystemExit, OSError, ValueError, subprocess.TimeoutExpired) as error:
+                errors[name] = str(error)
+
+        state.setdefault("accounts", [])
+        account = config_account() if CONFIG.exists() else None
+        live = owner(saved, account)
         if live:
             usage_state(state, live, account)
 
-        for name in PRIORITY:
+        for name in account_names(state):
             if name not in saved:
                 print(f"  {name}: {errors.get(name, 'not saved')}")
                 continue
@@ -735,7 +844,7 @@ def cmd_measure(args: argparse.Namespace) -> int | None:
         if state is None or now - state.get("switchedAt", 0) < SETTLE:
             return RETRY
 
-        saved = saved_accounts()
+        saved = saved_accounts(state)
         with login_locks():
             account = config_account()
             item = keychain_read(LIVE, keychain_user()) or {}
@@ -794,7 +903,7 @@ def cmd_measure(args: argparse.Namespace) -> int | None:
         # may have reset. They share status's cache and backoff and never refresh tokens.
         check_others = full_until(full.get(current, {})) > now or any(
             name in saved and full_until(full.get(name, {})) <= now
-            for name in PRIORITY[: PRIORITY.index(current)]
+            for name in list(saved)[: list(saved).index(current)]
         )
         if check_others:
             for name, data in saved.items():
@@ -817,9 +926,17 @@ def cmd_measure(args: argparse.Namespace) -> int | None:
                     weights[name] = subscription(data["login"])[1]
                     pick(name, other_limits, [], full, time.time())
 
-        target = pick(current, limits, list(usage), full, time.time(), usage, weights)
+        target = pick(
+            current,
+            limits,
+            [name for name in saved if name in usage],
+            full,
+            time.time(),
+            usage,
+            weights,
+        )
         if target != current:
-            if switch(target, expected=(account, token)):
+            if switch(target, expected=(account, token), saved=saved):
                 state["switchedAt"] = time.time()
                 print(f"Claude account: {current} → {target}")
 
@@ -833,18 +950,23 @@ def cmd_measure(args: argparse.Namespace) -> int | None:
 
 def main() -> int | None:
     parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+        prog="claude-switch",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     commands = parser.add_subparsers(dest="command", required=True)
     add = commands.add_parser("add", help="Save the live login under a name.")
-    add.add_argument("name", choices=PRIORITY)
+    add.add_argument("name", type=account_name)
     add.add_argument("--from", dest="source", help="Move the login of this profile directory.")
     commands.add_parser("use", help="Switch every session to a saved account.").add_argument(
-        "name", choices=PRIORITY
+        "name", type=account_name
     )
+    rename = commands.add_parser("rename", help="Rename a saved account, keeping its priority.")
+    rename.add_argument("old", type=account_name)
+    rename.add_argument("new", type=account_name)
     commands.add_parser("status", help="Show remaining limits and reset times for each account.")
     commands.add_parser("measure", help="Switch on rate limits read from stdin (the mod).")
-    args = parser.parse_args()
+    args = parser.parse_args(sys.argv[1:] or ["status"])
 
     # Either variable moves Claude Code's login to another Keychain item and config file.
     other = [

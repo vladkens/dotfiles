@@ -100,6 +100,19 @@ class Home(unittest.TestCase):
 
     def save(self, name: str, account: dict, token: str) -> None:
         self.keychain[(sw.SAVED, name)] = {"login": login(token), "oauthAccount": account}
+        state = json.loads(sw.STATE.read_text()) if sw.STATE.exists() else {}
+        names = state.setdefault("accounts", [])
+        if name not in names:
+            names.append(name)
+
+        sw.STATE.write_text(json.dumps(state))
+
+    def write_state(self, text: str) -> None:
+        state = json.loads(text)
+        if "accounts" not in state and sw.STATE.exists():
+            state["accounts"] = json.loads(sw.STATE.read_text()).get("accounts", [])
+
+        sw.STATE.write_text(json.dumps(state))
 
     def set_plan(self, name: str, kind: str, tier: str) -> None:
         saved = self.keychain[(sw.SAVED, name)]
@@ -306,7 +319,7 @@ class SwitchTest(Home):
     def test_same_hint_is_processed_after_settle_without_a_new_response(self):
         self.log_in(SW, "sw")
         self.usage = FULL
-        sw.STATE.write_text(json.dumps({"switchedAt": 1000}))
+        self.write_state(json.dumps({"switchedAt": 1000}))
         with mock.patch.object(sw.time, "time", return_value=1030):
             self.assertEqual(self.measure(FULL), sw.RETRY)
 
@@ -319,7 +332,7 @@ class SwitchTest(Home):
 
     def test_a_delayed_sw_hint_does_not_block_personal(self):
         self.log_in(PERSONAL, "me")
-        sw.STATE.write_text(json.dumps({"full": {"sw": 5000}, "switchedAt": 1000}))
+        self.write_state(json.dumps({"full": {"sw": 5000}, "switchedAt": 1000}))
         with mock.patch.object(sw.time, "time", return_value=1061):
             self.assertIsNone(self.measure(FULL))
 
@@ -357,7 +370,7 @@ class SwitchTest(Home):
     def test_usage_failure_preserves_full_and_retries_after_backoff(self):
         self.log_in(SW, "sw")
         before = {"personal": 5000}
-        sw.STATE.write_text(json.dumps({"full": before}))
+        self.write_state(json.dumps({"full": before}))
         with (
             mock.patch.object(sw.time, "time", return_value=1000),
             mock.patch.object(sw, "oauth_get", side_effect=sw.UsageUnavailable("throttled", 300)),
@@ -380,7 +393,7 @@ class SwitchTest(Home):
     def test_rate_limits_back_off_silently_across_calls_without_switching(self):
         self.log_in(SW, "sw")
         before = {"personal": 50_000}
-        sw.STATE.write_text(json.dumps({"full": before}))
+        self.write_state(json.dumps({"full": before}))
         now = 1000
         for delay in (300, 450, 675, 1012.5, 1518.75, 1800, 1800):
             with (
@@ -414,7 +427,7 @@ class SwitchTest(Home):
 
     def test_rate_limit_respects_a_server_delay_longer_than_the_backoff_cap(self):
         self.log_in(SW, "sw")
-        sw.STATE.write_text(json.dumps({"usageBackoff": 1518.75}))
+        self.write_state(json.dumps({"usageBackoff": 1518.75}))
         with (
             mock.patch.object(sw.time, "time", return_value=1000),
             mock.patch.object(
@@ -431,7 +444,7 @@ class SwitchTest(Home):
 
     def test_success_clears_rate_limit_backoff_and_error(self):
         self.log_in(SW, "sw")
-        sw.STATE.write_text(json.dumps({"usageBackoff": 1800, "usageError": "HTTP 429"}))
+        self.write_state(json.dumps({"usageBackoff": 1800, "usageError": "HTTP 429"}))
         with mock.patch.object(sw.time, "time", return_value=1000):
             self.assertIsNone(self.measure(LOW))
 
@@ -507,7 +520,7 @@ class SwitchTest(Home):
         full = {"sw": {"five_hour": 5000}}
         for profile in ({}, {"account": []}, {"account": {"uuid": "a-sw"}, "organization": {}}):
             with self.subTest(profile=profile):
-                sw.STATE.write_text(json.dumps({"full": full}))
+                self.write_state(json.dumps({"full": full}))
                 with mock.patch.object(sw, "oauth_get", return_value=profile):
                     self.assertEqual(self.measure(FULL), sw.RETRY)
 
@@ -525,7 +538,7 @@ class SwitchTest(Home):
             {"five_hour": None},
         ):
             with self.subTest(usage=usage):
-                sw.STATE.write_text(json.dumps({"full": full}))
+                self.write_state(json.dumps({"full": full}))
                 with mock.patch.object(sw, "oauth_get", side_effect=[profile, usage]):
                     self.assertEqual(self.measure(FULL), sw.RETRY)
 
@@ -559,7 +572,7 @@ class ReserveSwitchTest(Home):
         self.set_plan("sw", "team", "default_raven")
         self.set_plan("personal", "max", "default_claude_max_20x")
         self.usage_by_token = {"at-sw": windows(99, 17), "at-me": windows(14, 97)}
-        sw.STATE.write_text(
+        self.write_state(
             json.dumps({"full": {"sw": {"five_hour": 5000}, "personal": {"seven_day": 6000}}})
         )
 
@@ -636,7 +649,7 @@ class ReserveSwitchTest(Home):
             usageRetryAt=1300,
             usageError="Account usage check failed (HTTP 429); will retry",
         )
-        sw.STATE.write_text(json.dumps(state))
+        self.write_state(json.dumps(state))
         with (
             mock.patch.object(sw.time, "time", return_value=1001),
             mock.patch.object(sw, "oauth_get") as request,
@@ -738,7 +751,7 @@ class StatusTest(Home):
 
         before = dict(self.keychain)
         full = {"sw": {"seven_day": 7200}}
-        sw.STATE.write_text(json.dumps({"full": full}))
+        self.write_state(json.dumps({"full": full}))
         with mock.patch.object(sw, "oauth_get", side_effect=request) as get:
             output = self.status()
 
@@ -818,7 +831,7 @@ class StatusTest(Home):
         self.assertNotIn("100% left", output)
 
     def test_old_state_keeps_reset_times_without_inventing_percentages(self):
-        sw.STATE.write_text(
+        self.write_state(
             json.dumps(
                 {
                     "full": {"sw": {"seven_day": 7200}},
@@ -884,7 +897,147 @@ class StatusTest(Home):
         self.assertIn("Reserve: ~60 Pro units (estimate)", output)
 
 
+class CliTest(unittest.TestCase):
+    def test_no_command_defaults_to_status_and_explicit_commands_still_dispatch(self):
+        for argv, command in (([], "status"), (["status"], "status"), (["use", "me"], "use")):
+            with (
+                self.subTest(argv=argv),
+                mock.patch.dict(os.environ, {}, clear=True),
+                mock.patch("sys.argv", ["claude-switch", *argv]),
+                mock.patch.object(sw, f"cmd_{command}") as handler,
+            ):
+                sw.main()
+                self.assertEqual(handler.call_args.args[0].command, command)
+
+    def test_help_uses_public_name_without_running_status(self):
+        with (
+            mock.patch("sys.argv", ["account-switch.py", "--help"]),
+            mock.patch("sys.stdout", new_callable=io.StringIO) as output,
+            mock.patch.object(sw, "cmd_status") as status,
+            self.assertRaises(SystemExit) as error,
+        ):
+            sw.main()
+
+        self.assertEqual(error.exception.code, 0)
+        self.assertIn("usage: claude-switch", output.getvalue())
+        self.assertIn("defaults to status", output.getvalue())
+        status.assert_not_called()
+
+
 class AddTest(Home):
+    def add(self, name, account, token):
+        self.log_in(account, token)
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            sw.cmd_add(argparse.Namespace(name=name, source=None))
+
+    def test_arbitrary_names_keep_addition_order_and_work_with_use_and_status(self):
+        third = {"accountUuid": "a-third", "organizationUuid": "o-third"}
+        names = ["Работа", 'Personal "Max"', "third-account"]
+        for name, account in zip(names, [SW, PERSONAL, third]):
+            self.add(name, account, name)
+
+        self.assertEqual(json.loads(sw.STATE.read_text())["accounts"], names)
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+            sw.cmd_use(argparse.Namespace(name=names[0]))
+            sw.cmd_status(None)
+
+        self.assertEqual(self.live_account(), SW)
+        text = output.getvalue()
+        self.assertLess(text.index(names[0] + ":"), text.index(names[1] + ":"))
+        self.assertLess(text.index(names[1] + ":"), text.index(names[2] + ":"))
+
+    def test_empty_registry_starts_with_the_first_added_name(self):
+        self.assertEqual(sw.account_names(), [])
+        self.write_state(json.dumps({"full": {"unused": 5000}}))
+        self.add("first", SW, "sw")
+        state = json.loads(sw.STATE.read_text())
+        self.assertEqual(state["accounts"], ["first"])
+        self.assertEqual(state["full"], {"unused": 5000})
+
+    def test_resaving_the_same_account_updates_tokens_without_reordering(self):
+        self.add("first", SW, "sw")
+        self.add("second", PERSONAL, "me")
+        self.add("first", SW, "new")
+        self.assertEqual(json.loads(sw.STATE.read_text())["accounts"], ["first", "second"])
+        self.assertEqual(self.keychain[(sw.SAVED, "first")]["login"], login("new"))
+
+    def test_add_refuses_to_overwrite_another_account_without_any_writes(self):
+        self.add("me", PERSONAL, "personal")
+        self.log_in(SW, "work")
+        before = sw.STATE.read_bytes()
+        with (
+            mock.patch.object(sw, "keychain_write") as write,
+            mock.patch.object(sw, "keychain_delete") as delete,
+            self.assertRaisesRegex(SystemExit, "claude-switch rename me NEW_NAME"),
+        ):
+            sw.cmd_add(argparse.Namespace(name="me", source=None))
+
+        write.assert_not_called()
+        delete.assert_not_called()
+        self.assertEqual(sw.STATE.read_bytes(), before)
+        self.assertEqual(self.keychain[(sw.SAVED, "me")]["login"], login("personal"))
+        self.assertEqual(self.live_account(), SW)
+
+    def test_add_refuses_an_occupied_keychain_name_missing_from_registry(self):
+        self.keychain[(sw.SAVED, "me")] = {"login": login("personal"), "oauthAccount": PERSONAL}
+        self.log_in(SW, "work")
+        with self.assertRaisesRegex(SystemExit, "already belongs to another account"):
+            sw.cmd_add(argparse.Namespace(name="me", source=None))
+
+        self.assertFalse(sw.STATE.exists())
+        self.assertEqual(self.keychain[(sw.SAVED, "me")]["login"], login("personal"))
+
+    def test_duplicate_login_cannot_be_registered_under_another_name(self):
+        self.add("first", SW, "sw")
+        with self.assertRaises(SystemExit) as error:
+            sw.cmd_add(argparse.Namespace(name="new work", source=None))
+
+        self.assertEqual(
+            str(error.exception),
+            "This login is already saved as first.\n"
+            "Open a Claude Code session for this profile, run /login and sign into "
+            "another account, then retry:\n  claude-switch add 'new work'",
+        )
+
+        self.assertEqual(json.loads(sw.STATE.read_text())["accounts"], ["first"])
+        self.assertNotIn((sw.SAVED, "new work"), self.keychain)
+
+    def test_measure_uses_all_accounts_and_returns_in_registry_order(self):
+        third = {"accountUuid": "a-third", "organizationUuid": "o-third"}
+        for name, account in [("work", SW), ("home", PERSONAL), ("extra", third)]:
+            self.add(name, account, name)
+
+        self.usage_by_token = {"at-work": windows(99, 20), "at-home": windows(99, 20)}
+        self.log_in(SW, "work")
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(self.measure(FULL), sw.RETRY)
+
+        self.assertEqual(self.live_account(), third)
+        # All accounts now have room; prefer the first, even though usage was read live-first.
+        self.usage_by_token = {}
+        state = json.loads(sw.STATE.read_text())
+        state["switchedAt"] = 0
+        state["full"] = {}
+        state["usage"] = {}
+        self.write_state(json.dumps(state))
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(self.measure(LOW), sw.RETRY)
+
+        self.assertEqual(self.live_account(), SW)
+
+    def test_cli_accepts_unicode_names_and_rejects_empty_or_control_names(self):
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch("sys.argv", ["claude-switch", "add", "Работа Max"]),
+            mock.patch.object(sw, "cmd_add") as add,
+        ):
+            sw.main()
+            self.assertEqual(add.call_args.args[0].name, "Работа Max")
+
+        for name in ("", "  ", "line\nbreak", "null\0byte"):
+            with self.subTest(name=name), self.assertRaises(argparse.ArgumentTypeError):
+                sw.account_name(name)
+
     def test_add_from_a_profile_moves_its_login(self):
         profile = Path(self.tmp.name) / ".claude-sw"
         profile.mkdir()
@@ -905,6 +1058,135 @@ class AddTest(Home):
         self.assertEqual(item, "Claude Code-credentials-4f691c5c")
 
 
+class RenameTest(Home):
+    def rename(self, old="me", new="sw"):
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            sw.cmd_rename(argparse.Namespace(old=old, new=new))
+
+    def test_rename_keeps_priority_usage_and_credentials_without_touching_live_login(self):
+        self.save("before", PERSONAL, "personal")
+        self.save("me", SW, "saved-work")
+        self.save("after", {"accountUuid": "other", "organizationUuid": "other"}, "other")
+        self.log_in(SW, "live-work")
+        self.write_state(json.dumps({"usage": {"me": {"checkedAt": 42}}, "full": {"me": 5000}}))
+        config = sw.CONFIG.read_bytes()
+        live = self.keychain[(sw.LIVE, "me")]
+        self.rename(new="Работа Max")
+
+        state = json.loads(sw.STATE.read_text())
+        self.assertEqual(state["accounts"], ["before", "Работа Max", "after"])
+        self.assertEqual(state["usage"], {"Работа Max": {"checkedAt": 42}})
+        self.assertEqual(state["full"], {"Работа Max": 5000})
+        self.assertEqual(self.keychain[(sw.SAVED, "Работа Max")]["login"], login("saved-work"))
+        self.assertNotIn((sw.SAVED, "me"), self.keychain)
+        self.assertEqual(self.keychain[(sw.LIVE, "me")], live)
+        self.assertEqual(sw.CONFIG.read_bytes(), config)
+
+    def test_rename_refuses_occupied_names_without_changes(self):
+        self.save("me", SW, "work")
+        self.save("sw", PERSONAL, "personal")
+        before = sw.STATE.read_bytes()
+        with (
+            mock.patch.object(sw, "keychain_write") as write,
+            mock.patch.object(sw, "keychain_delete") as delete,
+            self.assertRaisesRegex(SystemExit, "already in use"),
+        ):
+            self.rename()
+
+        write.assert_not_called()
+        delete.assert_not_called()
+        self.assertEqual(sw.STATE.read_bytes(), before)
+
+    def test_rename_does_not_inherit_stale_target_state(self):
+        self.save("me", SW, "work")
+        self.write_state(json.dumps({"usage": {"sw": {"checkedAt": 42}}, "full": {"sw": 5000}}))
+        self.rename()
+        state = json.loads(sw.STATE.read_text())
+        self.assertEqual(state["usage"], {})
+        self.assertEqual(state["full"], {})
+
+    def test_rename_refuses_orphan_keychain_target(self):
+        self.save("me", SW, "work")
+        self.keychain[(sw.SAVED, "sw")] = {"login": login("personal"), "oauthAccount": PERSONAL}
+        with self.assertRaisesRegex(SystemExit, "already in use"):
+            self.rename()
+
+        self.assertEqual(self.keychain[(sw.SAVED, "sw")]["login"], login("personal"))
+
+    def test_rename_missing_source_and_same_name(self):
+        self.save("me", SW, "work")
+        before = sw.STATE.read_bytes()
+        with self.assertRaisesRegex(SystemExit, "not a saved account"):
+            self.rename(old="missing")
+
+        with mock.patch.object(sw, "keychain_write") as write:
+            self.rename(new="me")
+
+        write.assert_not_called()
+        self.assertEqual(sw.STATE.read_bytes(), before)
+
+    def test_rename_rolls_back_after_registry_write_failure(self):
+        self.save("me", SW, "work")
+        before = sw.STATE.read_bytes()
+        with (
+            mock.patch.object(sw, "write_state", side_effect=OSError("disk full")),
+            self.assertRaisesRegex(OSError, "disk full"),
+        ):
+            self.rename()
+
+        self.assertEqual(sw.STATE.read_bytes(), before)
+        self.assertEqual(self.keychain[(sw.SAVED, "me")]["login"], login("work"))
+        self.assertNotIn((sw.SAVED, "sw"), self.keychain)
+
+    def test_rename_rolls_back_after_source_delete_failure(self):
+        self.save("me", SW, "work")
+        before = json.loads(sw.STATE.read_text())
+
+        def delete(service, name):
+            self.keychain.pop((service, name), None)
+            if name == "me":
+                raise OSError("delete failed")
+
+        with (
+            mock.patch.object(sw, "keychain_delete", side_effect=delete),
+            self.assertRaisesRegex(OSError, "delete failed"),
+        ):
+            self.rename()
+
+        self.assertEqual(json.loads(sw.STATE.read_text()), before)
+        self.assertEqual(self.keychain[(sw.SAVED, "me")]["login"], login("work"))
+        self.assertNotIn((sw.SAVED, "sw"), self.keychain)
+
+    def test_rename_cleans_partial_target_write_and_dispatches_cli(self):
+        self.save("me", SW, "work")
+        before = sw.STATE.read_bytes()
+        write = sw.keychain_write
+
+        def fail(service, name, payload):
+            write(service, name, payload)
+            if name == "sw":
+                raise OSError("write failed")
+
+        with (
+            mock.patch.object(sw, "keychain_write", side_effect=fail),
+            self.assertRaisesRegex(OSError, "write failed"),
+        ):
+            self.rename()
+
+        self.assertEqual(sw.STATE.read_bytes(), before)
+        self.assertNotIn((sw.SAVED, "sw"), self.keychain)
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch("sys.argv", ["claude-switch", "rename", "me", "Работа Max"]),
+            mock.patch.object(sw, "cmd_rename") as rename,
+        ):
+            sw.main()
+
+        self.assertEqual(
+            vars(rename.call_args.args[0]), {"command": "rename", "old": "me", "new": "Работа Max"}
+        )
+
+
 class LockTest(Home):
     def test_stale_lock_is_taken_and_a_live_one_waited_for(self):
         lock = sw.CLAUDE_DIR / ".oauth_refresh.lock"
@@ -920,6 +1202,22 @@ class LockTest(Home):
             pass
 
         self.assertTrue(lock.exists())
+
+
+class KeychainTest(unittest.TestCase):
+    def test_names_with_quotes_use_arguments_instead_of_interactive_commands(self):
+        name = 'Работа "Max" \\ account'
+        data = {"login": login("secret")}
+        with (
+            mock.patch.object(sw.subprocess, "run", return_value=mock.Mock(returncode=0)) as run,
+            mock.patch.object(sw, "keychain_read", return_value=data),
+        ):
+            sw.keychain_write(sw.SAVED, name, data)
+
+        args = run.call_args.args[0]
+        self.assertEqual(args[:2], ["security", "add-generic-password"])
+        self.assertEqual(args[args.index("-a") + 1], name)
+        self.assertIsNone(run.call_args.kwargs["input"])
 
 
 class UsageTest(unittest.TestCase):
