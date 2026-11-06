@@ -61,6 +61,7 @@
   },
   "enabledPlugins": {},
   "extraKnownMarketplaces": {},
+  "viewMode": "focus",
   "spinnerTipsEnabled": false,
   "effortLevel": "xhigh",
   "modelSettings": {
@@ -70,12 +71,11 @@
   },
   "autoUpdatesChannel": "stable",
   "tui": "fullscreen",
-  "viewMode": "focus",
-  "showTurnDuration": false,
   "autoMemoryEnabled": false,
   "skipDangerousModePermissionPrompt": true,
   "theme": "auto",
   "editorMode": "normal",
+  "showTurnDuration": false,
   "remoteControlAtStartup": false,
   "autoMode": {
     "allow": [

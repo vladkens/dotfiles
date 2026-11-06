@@ -11,6 +11,7 @@ personality = "pragmatic"
 PNPM_CONFIG_PREFER_OFFLINE = "true"
 
 [tui]
+copy_on_select = "always"
 session_picker_view = "dense"
 show_tooltips = false
 status_line = [

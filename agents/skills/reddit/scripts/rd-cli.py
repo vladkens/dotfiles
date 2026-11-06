@@ -15,7 +15,7 @@ Examples (prefix commands with `uv run --script rd-cli.py`):
   subs
 
 Requests use the reddit.com session of a logged-in browser, read with `unjar`
-(Chrome's default profile unless -b/-p choose another). macOS may ask to allow
+(the default browser unless -b/-p choose another). macOS may ask to allow
 Keychain access. The cookies stay in memory only. Without a session, or with
 --rss, `sub` and `search` fall back to RSS: one request of at most 100 entries,
 no scores or comment counts, and about one request per minute.
@@ -71,12 +71,12 @@ ALLOWED = [
 # MARK: HTTP
 
 
-def session_cookies(browser: str | None, profile: str | None) -> dict[str, str]:
+def session_cookies(browser: str, profile: str | None) -> dict[str, str]:
     unjar = shutil.which("unjar")
     if not unjar:
         raise RuntimeError("unjar is not installed; see https://github.com/vladkens/unjar")
 
-    options = [*(["-b", browser] if browser else []), *(["-p", profile] if profile else [])]
+    options = ["-b", browser, *(["-p", profile] if profile else [])]
     result = subprocess.run(
         [unjar, "-f", "header", *options, "reddit.com"],
         capture_output=True,
@@ -93,7 +93,7 @@ def session_cookies(browser: str | None, profile: str | None) -> dict[str, str]:
 
 
 class Reddit:
-    def __init__(self, browser: str | None, profile: str | None, rss: bool):
+    def __init__(self, browser: str, profile: str | None, rss: bool):
         cookies = {} if rss else session_cookies(browser, profile)
         self.mode = "session" if cookies else "anonymous"
         # Reddit blocks anonymous requests with an impersonated Chrome TLS fingerprint, but
@@ -138,7 +138,7 @@ class Reddit:
             if rs.status_code == 403 and b"blocked by network security" in rs.content:
                 raise RuntimeError(
                     "Reddit blocks anonymous requests from this network; "
-                    "log in to reddit.com in Chrome"
+                    "log in to reddit.com in the default browser"
                 )
             if 300 <= rs.status_code < 400:
                 raise RuntimeError(f"Reddit redirected {path}: missing, banned or private?")
@@ -463,7 +463,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("-b", "--browser", help="Browser for unjar (default: chrome).")
+    parser.add_argument("-b", "--browser", default="helium", help="Browser for unjar.")
     parser.add_argument("-p", "--profile", help="Browser profile for unjar (see `unjar list`).")
     parser.add_argument(
         "--rss", action="store_true", help="Skip the browser session; read listings from RSS."

@@ -7,7 +7,7 @@ description: Read subreddit posts, the home feed, post comment threads, search r
 
 Use the bundled `scripts/rd-cli.py` for Reddit reading. Resolve `<skill-dir>` to the directory containing this `SKILL.md`, not the current working directory.
 
-The CLI requires `uv`, [`unjar`](https://github.com/vladkens/unjar) on `PATH`, and a reddit.com login in a local browser, Chrome's default profile unless `-b`/`-p` choose another (`unjar list` shows profiles). unjar reads the browser's Reddit cookies; macOS may ask to allow Keychain access. The cookies stay in memory only. Python and dependencies are declared in the script's inline uv metadata.
+The CLI requires `uv`, [`unjar`](https://github.com/vladkens/unjar) on `PATH`, and a reddit.com login in the default browser unless `-b`/`-p` choose another (`unjar list` shows profiles). unjar reads the browser's Reddit cookies; macOS may ask to allow Keychain access. The cookies stay in memory only. Python and dependencies are declared in the script's inline uv metadata.
 
 ## Commands
 

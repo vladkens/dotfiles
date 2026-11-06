@@ -7,14 +7,14 @@
 - Report a blocker at once; never build a degraded version around it.
 - Ask only when the answer changes the direction; otherwise decide and say what you decided.
 - When the user has to act, give the exact command to run or a full link (a PR's URL, never just its number).
-- The user reads replies in a terminal and copies from them: text meant to be copied (posts, messages, snippets) goes as plain text, never in Markdown blockquotes (`>`), whose markers come along in the copy.
+- The user reads replies in a terminal and copies from them: text meant to be copied (posts, messages, snippets) goes as plain text, never in Markdown blockquotes (`>`), whose markers come along in the copy. Lists and overviews go as plain text too: no Markdown tables, bold or headings, one item per line.
 - Check facts about the outside world (companies, projects, releases, versions, people) on the web before stating them; never answer such things from memory.
 - Talk only about what the user is working on now: don't bring up other open work (PRs, CI, agents, tasks) unless asked, and never close, reopen or open a PR on your own to quiet a hook or tidy up.
 
 ## Instruction files
 
 - A repository's `agents.md` holds only what an agent must know about that project and wouldn't do anyway: what it is and where each fact lives, its boundaries (what changes only with the person's approval, allowed dependencies), and its conventions that differ from the defaults. Personal and cross-project rules go here; the readme's Contributing only welcomes pull requests, agent-made ones included, and points to `agents.md`; no slogans, generic advice or what a formatter or CI enforces.
-- A public repo's readme ends with these sections in this order: Roadmap (if any), `## 🤖 How it's made`, Contributing, License. How it's made is one paragraph: "<name> is built with AI agents following [agents.md](agents.md): I choose what to build, review the changes and test them on real machines. Before agents, I wrote software by hand for years ([macmon](https://github.com/vladkens/macmon), [twscrape](https://github.com/vladkens/twscrape), [ecloop](https://github.com/vladkens/ecloop)). Releases are rare on purpose: I'd rather test and polish a set of changes than ship each one as it lands, and I try not to break your config or data; when something has to break, [changelog.md](changelog.md) says so." A project first written by hand starts "<name> started hand-written and is now built with AI agents…" and leaves itself out of the list; without agents.md drop "following [agents.md](agents.md)"; without changelog.md end at "config or data."
+- A public repo's readme keeps one simple structure: title and tagline, Features, Install, Usage, project sections, Contributing, License.
 
 ## Git
 
@@ -28,6 +28,7 @@
 
 - Separate logical steps in code with a blank line, also after an `if`, `for`, `while`, `loop` or `match` block before the next statement.
 - Keep each Markdown paragraph on one physical line.
+- Name scripts in kebab-case.
 - Makefiles: line 1 is `.PHONY:` with the base targets that exist, in this order: `prepare` (format, autofix), `check` (read-only lint and type checks), `test`, `build`, `update` (dependencies), `clean`; they follow in that order after the shared variables. Project targets come after them under their own `.PHONY:`, each with a short `# what it does`; a target longer than a line or two calls a script.
 
 ## Apps
@@ -40,6 +41,7 @@
 
 ## Machine
 
+- The user's interactive shell is fish, whatever the agent's own shell is: every command given to the user must run in fish (`(cmd)` substitution, `env VAR=value cmd`, no bash-only syntax) and be checked with `fish -c` first when possible. With a changed `HOME`, use absolute paths: `~` expands to the new value.
 - VMs: run Linux, Windows and macOS checks in `~/Code/vm` through its `./vm` (see its readme); never edit that project from another one, keep at most two VMs running (`./vm stop <profile>` the rest), never quit UTM yourself.
 - Never run Instruments or `xcrun xctrace`: on this Mac they froze the window server and needed a hard reset.
 - `~/Code/notes` is the user's private notes repo: local git, no remote, never push it. Save private things (plans, business, ideas) to `~/Code/notes/<project>/` (the root for cross-project) by its `agents.md`, commit once per finished result, and never copy them into a project repo.

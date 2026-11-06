@@ -271,7 +271,7 @@ MACOS_LAUNCHD = [
     LaunchAgent("com.local.KeyRemapping", CAPS_LOCK_TO_F19),
     # Time Machine: hourly local snapshots
     LaunchDaemon("local.hourly-snapshot", ["/usr/bin/tmutil", "localsnapshot"], hourly=True),
-    # Media keys: Play/Pause reach Chrome and other apps
+    # Media keys: Play/Pause reach browsers and other apps
     AppleAgent("com.apple.rcd"),
 ]
 
@@ -280,6 +280,18 @@ macos = Module(
     defaults=MACOS_DEFAULTS,
     launchd=MACOS_LAUNCHD,
 )
+
+browser = Module("browser", cask=["helium-browser"])
+
+
+# fmt: off
+monitorcontrol = Module("monitorcontrol", cask=["monitorcontrol"], defaults=[
+    Default("app.monitorcontrol.MonitorControl", "hideVolume", True),  # hide the volume slider in the menu
+    Default("app.monitorcontrol.MonitorControl", "enableSliderSnap", True),  # sliders snap to round values
+    Default("app.monitorcontrol.MonitorControl", "showTickMarks", True),  # tick marks on sliders
+    Default("app.monitorcontrol.MonitorControl", "SUEnableAutomaticChecks", False),  # no self-update checks; brew handles updates
+])
+# fmt: on
 
 # desktop = Module(
 #     "desktop",
@@ -308,6 +320,8 @@ air = Profile(
         claude,
         codex,
         macos,
+        browser,
+        monitorcontrol,
     ],
 )
 
