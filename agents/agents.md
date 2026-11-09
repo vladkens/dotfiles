@@ -22,6 +22,7 @@
 - A commit subject and a PR title (its squash commit's subject) are short, at most ~50 characters: one change, no second clause after `;` or `,`; details go in the PR's description on GitHub, never in a commit body.
 - Create worktrees only at `<project-root>/.worktrees/<name>`; keep `node_modules`, `.venv` and build outputs local to each worktree.
 - Never open a pull request for a change of a line or two, a rule tweak or a docs fix: add it to an open PR close in topic, or keep it for the next one.
+- A pull request's branch in the person's own repos is the agent's to rewrite: push it with `git push --force-with-lease` without asking; never plain `--force`, never the default branch.
 - Rewriting history (rebase, amend, filter-repo) keeps each commit's date: the committer date equals the author date (`git rebase --committer-date-is-author-date`, or `GIT_COMMITTER_DATE` from `%aI`); check with `git log --format='%aI %cI'`.
 
 ## Code
@@ -34,6 +35,7 @@
 ## Apps
 
 - An app never opens a window, popup or dialog by itself and never takes the focus: not on a hotkey, an error or at launch. Errors and missing permissions go to its quiet status (HUD, menu bar icon and menu, log).
+- Texts in an app's UI say in a few plain words what is wrong and what to do, for a person who knows nothing of its internals; measurements, timings, numbers and causes go to the log.
 
 ## Packages
 
