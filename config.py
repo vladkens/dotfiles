@@ -65,6 +65,11 @@ ghostty = Module(
     needs=[cli, fonts],
 )
 
+rex = Module(
+    "rex",
+    files={"dotfiles/rex/init.lua": "~/.config/rex/init.lua"},
+)
+
 zed = Module(
     "zed",
     cask=["zed"],
@@ -314,6 +319,7 @@ air = Profile(
         tmux,
         scripts,
         ghostty,
+        rex,
         zed,
         develop,
         sublime_merge,
@@ -333,6 +339,7 @@ pro = Profile(
         tmux,
         scripts,
         ghostty,
+        rex,
         zed,
         develop,
         sublime_merge,

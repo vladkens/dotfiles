@@ -23,6 +23,7 @@ LINE_MAX = 4096
 GLOBAL = "global"
 REF = "kc://"
 HOME = str(Path.home())
+UV_ENV = ("VIRTUAL_ENV", "UV", "UV_RUN_RECURSION_DEPTH")
 NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 LINE_RE = re.compile(r"(\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=)(.*)")
 
@@ -273,6 +274,15 @@ def cmd_rm(args: argparse.Namespace) -> None:
         fail(f"cannot delete {label(args.name, sc)}")
 
 
+def clean() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in UV_ENV}
+    venv, path = os.environ.get("VIRTUAL_ENV"), env.get("PATH")
+    if venv is not None and path is not None:
+        env["PATH"] = os.pathsep.join(x for x in path.split(os.pathsep) if x != f"{venv}/bin")
+
+    return env
+
+
 def cmd_run(args: argparse.Namespace) -> None:
     if not args.command:
         fail("usage: kc run [NAME...] [--env-file FILE] -- CMD [ARGS...]", 2)
@@ -286,7 +296,7 @@ def cmd_run(args: argparse.Namespace) -> None:
 
     want = {name: (name, dirs) for name, sc in idx if sc in dirs and name not in os.environ}
     want |= {name: (name, scopes) for name in args.names}
-    want |= {k: (v.removeprefix(REF), scopes) for k, v in refs.items()}
+    want |= {k: (v.removeprefix(REF) or k, scopes) for k, v in refs.items()}
 
     found = {}
     for key, (name, where) in want.items():
@@ -297,7 +307,7 @@ def cmd_run(args: argparse.Namespace) -> None:
         found[key] = (name, sc)
 
     values = {x: read(*x).decode(errors="surrogateescape") for x in set(found.values())}
-    env = os.environ | {key: values[x] for key, x in found.items()}
+    env = clean() | {key: values[x] for key, x in found.items()}
 
     try:
         os.execvpe(args.command[0], args.command, env)
