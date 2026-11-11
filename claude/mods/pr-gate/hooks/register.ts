@@ -37,16 +37,16 @@ const TOOLS = [
   {
     name: "claim",
     description:
-      "Make this session the owner of a PR's CI: its turn doesn't end while that CI runs, and it" +
-      " hears once when CI fails. A push makes the session the owner already; claim takes over" +
-      " a PR another session pushed.",
+      "Make this session the owner of a PR's CI: it hears once, at the end of a turn, when that" +
+      " CI fails. A push makes the session the owner already; claim takes over a PR another" +
+      " session pushed.",
     inputSchema: OWNER,
   },
   {
     name: "release",
     description:
-      "Stop watching a PR's CI: nobody owns it any more, so no turn waits for it. For CI that" +
-      " can't finish.",
+      "Stop watching a PR's CI: nobody owns it any more, so no session hears when it fails. For" +
+      " CI that can't finish or doesn't matter.",
     inputSchema: OWNER,
     isDeferred: false,
   },
@@ -69,13 +69,16 @@ function script($: EngineInterface, args: string[]) {
   return ["uv", "run", "--script", `${$.plugin.root}/pr-gate.py`, ...args]
 }
 
-// The hook commands fail open: anything but exit 2 lets the call or the stop go on.
+// The hook commands fail open: anything but exit 2 lets the call or the stop go on. Their stdout
+// is the block on exit 2, a note for the person on exit 0.
 async function hook($: EngineInterface, name: string, input: object) {
   const init = { stdin: JSON.stringify(input), timeoutMs: 30_000 }
   const run = await $.process.run(script($, [name]), init)
   if (run.stderr.trim()) $.ui.log(run.stderr.trim(), { to: "debug" })
 
-  return run.exitCode === 2 ? run.stdout.trim() : ""
+  const out = run.stdout.trim()
+
+  return run.exitCode === 2 ? { block: out, note: "" } : { block: "", note: out }
 }
 
 async function where($: EngineInterface, e: Record<string, unknown>) {
@@ -126,7 +129,7 @@ export const register: Register = on => {
     let input: { command: string; cwd: string; session_id: string } | undefined
     try {
       input = { command: e.command, cwd: await $.session.cwd(), session_id: await $.session.id() }
-      const deny = await hook($, "pre", { command: input.command, cwd: input.cwd })
+      const deny = (await hook($, "pre", { command: input.command, cwd: input.cwd })).block
       if (deny) return { deny }
     } catch (err) {
       $.ui.log(`pr-gate: pre hook failed, not blocking: ${err}`, { to: "debug" })
@@ -144,10 +147,12 @@ export const register: Register = on => {
     return ran
   })
 
+  // CI still running never blocks the stop: the person sees a note, and a later stop looks again.
   on("classic.Stop", async ($, e, next) => {
     const below = await next(e)
     try {
-      const block = await hook($, "stop", { session_id: e.session_id })
+      const { block, note } = await hook($, "stop", { session_id: e.session_id })
+      if (note) $.ui.log(note)
       if (block) return { ...below, block: below.block ? `${below.block}\n\n${block}` : block }
     } catch (err) {
       $.ui.log(`pr-gate: stop hook failed, not blocking: ${err}`, { to: "debug" })

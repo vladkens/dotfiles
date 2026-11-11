@@ -116,15 +116,30 @@ test("hands any command naming push to the script, and only those", async ($, on
   expect(commands).toEqual(["ls"])
 })
 
-test("keeps the turn going while CI runs", async ($, on) => {
+test("keeps the turn going once when CI failed", async ($, on) => {
   session(on)
-  const runs = script(on, { stop: ran("pr-gate: CI is still running (x#1).\n", 2) })
+  const runs = script(on, { stop: ran("pr-gate: CI failed (x#1 (test)).\n", 2) })
   on("classic.Stop", () => ({}))
 
   const res = await $.classic.Stop({ session_id: "s1", stop_hook_active: false })
 
-  expect(res.block).toBe("pr-gate: CI is still running (x#1).")
+  expect(res.block).toBe("pr-gate: CI failed (x#1 (test)).")
   expect(JSON.parse(runs[0]?.stdin ?? "")).toEqual({ session_id: "s1" })
+})
+
+test("lets the turn end while CI runs, with a note in the transcript", async ($, on) => {
+  on("session.id", () => ({ value: "s1" }))
+  on("session.cwd", () => ({ value: "/repo" }))
+  const note = "pr-gate: CI is still running (x#1 (test)); a later stop checks it again."
+  script(on, { stop: ran(`${note}\n`) })
+  const logs: { text: string; to?: string }[] = []
+  on("ui.log", (_, e) => (logs.push({ text: e.text, to: e.to }), { value: undefined }))
+  on("classic.Stop", () => ({}))
+
+  const res = await $.classic.Stop({ session_id: "s1", stop_hook_active: false })
+
+  expect(res.block).toBeUndefined()
+  expect(logs.filter(x => x.to !== "debug").map(x => x.text)).toEqual([note])
 })
 
 test("lets the turn end when nothing is waited for", async ($, on) => {

@@ -320,20 +320,36 @@ class StopTest(Repo):
 
     def look(self, state: str):
         def look(x, timeout=15):
-            x.state, x.waiting, x.slug = state, ["test"], "vladkens/x"
+            x.state, x.slug = state, "vladkens/x"
+            x.waiting, x.bad = (["test"], []) if state == "running" else ([], ["test"])
             x.pr = {"number": 1, "headRefOid": "abc"}
             return x
 
         return mock.patch.object(pg.Owned, "look", look)
 
-    def test_blocks_while_ci_runs(self):
+    def test_lets_the_turn_end_while_ci_runs(self):
         self.own(time.time())
+        before = pg.owners()
         with self.look("running"):
             code, out = self.call(pg.stop, {"session_id": "s1"})
 
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            out,
+            "pr-gate: CI is still running (vladkens/x#1 (test)); a later stop checks it again.\n",
+        )
+        self.assertNotIn("--watch", out)
+        self.assertEqual(pg.owners(), before)
+
+    def test_blocks_once_when_ci_failed(self):
+        self.own(time.time())
+        with self.look("failed"):
+            code, out = self.call(pg.stop, {"session_id": "s1"})
+            again = self.call(pg.stop, {"session_id": "s1"})
+
         self.assertEqual(code, 2)
-        self.assertIn("CI is still running (vladkens/x#1 in", out)
-        self.assertIn("release tool", out)
+        self.assertIn("CI failed (vladkens/x#1 (test))", out)
+        self.assertEqual(again, (0, ""))
 
     def test_lets_another_session_stop(self):
         self.own(time.time())

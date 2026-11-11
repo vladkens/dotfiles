@@ -20,9 +20,10 @@ JSON object on stdin. They fail open: on their own errors they exit 0.
          hasn't passed, prints why it is denied and exits 2
   post   {command, cwd, session_id, stdout, stderr} after that call went through: the session
          owns the branches it pushed
-  stop   {session_id} at a Stop: while CI runs on an open PR this session owns, or once per pushed
-         commit when it failed, prints why the turn goes on and exits 2, so nobody hears "done"
-         before CI is green
+  stop   {session_id} at a Stop: once per pushed commit whose CI failed on an open PR this
+         session owns, prints why the turn goes on and exits 2, so nobody hears "done" over a red
+         CI; while CI still runs, prints a note for the person and exits 0, and a later Stop looks
+         again
 
 What counts is the branch's own code changes against the default branch: the changed lines of
 code files, without docs, lockfiles, tests, assets and whitespace. They are compared as a set of
@@ -35,7 +36,7 @@ changed since the last deep review passed DEEP_LINES; at most DEEP_MAX per branc
 can't run blocks, for the person to look at. State is kept per branch in <git common dir>/pr-gate/.
 
 A session owns a branch when it pushed it or claimed it last (last one wins; subagents push for
-their parent session), for OWN_TTL after that; only its owner's Stop waits for the branch's CI.
+their parent session), for OWN_TTL after that; only its owner's Stop checks the branch's CI.
 Owners of every repository are in OWNERS (PR_GATE_OWNERS overrides the path); a merged or closed
 PR leaves it. Without a session id (Codex, a plain terminal) nothing is owned or gated.
 """
@@ -756,7 +757,7 @@ PR_FIELDS = "number,state,isDraft,headRefName,headRefOid,closedAt,statusCheckRol
 # A check still running, and one that ended badly (check runs' conclusions, statuses' states).
 WAITING = {"QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED", "EXPECTED"}
 BAD = {"FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR"}
-STUCK = 2 * 3600  # CI still waiting this long after the last push or claim won't finish: no gate
+STUCK = 2 * 3600  # CI waiting this long after the last push or claim won't finish: ignored
 STOP_TIME = 10  # seconds the Stop hook may take, gh calls and the lock included
 
 
@@ -970,8 +971,9 @@ class Owned:
 
 
 def stop() -> int:
-    """Blocks the end of a turn while an open, non-draft PR this session owns has CI running, or
-    once per pushed head when it failed: prints why and exits 2. Fails open on its own errors."""
+    """Blocks the end of a turn once per pushed head when CI failed on an open, non-draft PR this
+    session owns: prints why and exits 2. CI still running never blocks: it prints a note and
+    exits 0, keeping the owner, so a later stop looks again. Fails open on its own errors."""
     try:
         pld = json.load(sys.stdin)
         sid = pld.get("session_id")
@@ -1016,27 +1018,19 @@ def stop() -> int:
             print(f"pr-gate: stop hook can't save, not blocking on red CI: {e}", file=sys.stderr)
             failed = []
 
-    if running:
-        names = ", ".join(
-            f"{x.name} in {Path(x.repo).parent} ({', '.join(x.waiting)})" for x in running
-        )
-        reason = (
-            f"pr-gate: CI is still running ({names}). Wait for it with `gh pr checks <number>"
-            " -R <repo> --watch` (10-minute timeout) and report the result, or, if it can't"
-            " finish, call the pr-gate release tool with its number and its repository's"
-            " directory as path; don't call the work done before CI is green."
-        )
-    elif failed:
+    if failed:
         names = ", ".join(f"{x.name} ({', '.join(x.bad)})" for x in failed)
-        reason = (
+        print(
             f"pr-gate: CI failed ({names}). Look at it (`gh run view -R <repo> --log-failed`), fix"
             " it, or tell the person plainly that CI is red."
         )
-    else:
-        return 0
+        return 2
 
-    print(reason)
-    return 2
+    if running:
+        names = ", ".join(f"{x.name} ({', '.join(x.waiting)})" for x in running)
+        print(f"pr-gate: CI is still running ({names}); a later stop checks it again.")
+
+    return 0
 
 
 # MARK: Commands
@@ -1179,7 +1173,7 @@ def main() -> int:
     cmd.add_argument("--all", action="store_true", help="every owner in this repository")
     cmds.add_parser("pre", help="mod hook before a Bash call: deny an unreviewed push")
     cmds.add_parser("post", help="mod hook after a Bash call: own the pushed branches")
-    cmds.add_parser("stop", help="mod Stop hook: keep the turn going while CI runs")
+    cmds.add_parser("stop", help="mod Stop hook: keep the turn going once when CI failed")
     args = parser.parse_args()
     match args.cmd:
         case "pre":
