@@ -8,6 +8,7 @@
 Examples (prefix commands with `uv run --script ds-messages.py`):
   servers
   channels 123
+  threads https://discord.com/channels/123/456 --limit 100
   get https://discord.com/channels/123/456 --limit 100
   auth
 
@@ -104,6 +105,9 @@ def api_get(client: requests.Session, path: str, **params: Any) -> Any:
             time.sleep(delay)
             continue
 
+        if response.status_code == 202:
+            raise RuntimeError("Discord search index is not ready; try again later")
+
         if response.status_code == 401:
             return None
         if response.status_code == 403:
@@ -194,6 +198,51 @@ def channel_ids(url: str) -> tuple[str, str]:
     return match.group(1), match.group(2)
 
 
+def print_threads(
+    client: requests.Session, guild: str, channel: str, limit: int, query: str | None
+) -> None:
+    threads: dict[str, dict] = {}
+    first_messages: dict[str, dict] = {}
+    before = None
+    has_more = True
+    while len(threads) < limit and has_more:
+        params: dict[str, str | int] = {
+            "limit": min(25, limit - len(threads)),
+            "sort_by": "creation_time",
+            "sort_order": "desc",
+        }
+        if query:
+            params["name"] = query
+        if before:
+            params["max_id"] = before
+
+        page = api_get(client, f"/channels/{channel}/threads/search", **params)
+        if not isinstance(page, dict) or not isinstance(page.get("threads"), list):
+            raise TypeError("Discord session expired or thread search response is invalid")
+
+        items = page["threads"]
+        has_more = page.get("has_more", False)
+        previous_count = len(threads)
+        threads.update((item["id"], item) for item in items)
+        first_messages.update((item["channel_id"], item) for item in page.get("first_messages", []))
+        if has_more and (not items or len(threads) == previous_count):
+            raise RuntimeError("Discord thread pagination made no progress")
+
+        if items:
+            before = str(min(int(item["id"]) for item in items))
+
+    for item in sorted(threads.values(), key=lambda item: int(item["id"]), reverse=True):
+        status = "archived" if item.get("thread_metadata", {}).get("archived") else "active"
+        link = f"https://discord.com/channels/{guild}/{item['id']}"
+        print(f"# {item.get('name', '')} ({status})\n\n[Thread]({link})")
+        if item["id"] in first_messages:
+            print("\n" + format_message(first_messages[item["id"]], guild, item["id"]))
+
+        print()
+
+    print(f"threads: {len(threads)}; more: {str(has_more).lower()}", file=sys.stderr)
+
+
 def author(message: dict) -> str:
     user = message.get("author", {})
     return user.get("global_name") or user.get("username") or "unknown"
@@ -231,6 +280,10 @@ def main() -> None:
     commands.add_parser("servers", help="List servers the account belongs to")
     channels = commands.add_parser("channels", help="List a server's text channels with links")
     channels.add_argument("server", help="Server ID or https://discord.com/channels/SERVER link")
+    threads = commands.add_parser("threads", help="List active and archived public forum threads")
+    threads.add_argument("url")
+    threads.add_argument("--limit", type=int, default=100)
+    threads.add_argument("--query", help="Search thread titles")
     get = commands.add_parser("get", help="Print recent messages as Markdown, newest first")
     get.add_argument("url")
     get.add_argument("--limit", type=int, default=100)
@@ -239,8 +292,10 @@ def main() -> None:
     if args.command == "channels":
         guild = server_id(args.server)
 
-    if args.command == "get":
+    if args.command in {"get", "threads"}:
         guild, channel = channel_ids(args.url)
+        if args.command == "threads" and guild == "@me":
+            parser.error("threads requires a server forum URL")
         if args.limit < 1:
             parser.error("--limit must be positive")
 
@@ -256,6 +311,10 @@ def main() -> None:
 
         if args.command == "channels":
             print_channels(client, guild)
+            return
+
+        if args.command == "threads":
+            print_threads(client, guild, channel, args.limit, args.query)
             return
 
         messages: dict[str, dict] = {}

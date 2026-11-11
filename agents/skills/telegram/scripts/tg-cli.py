@@ -10,6 +10,8 @@ Examples (prefix commands with `uv run --script tg-cli.py`):
   feed --json                         Posts from subscriptions in the last 24 hours.
   feed --since 2026-10-01 --json        Posts from subscriptions since a given date.
   channel list --json
+  channel list --account 2 --json     Read through the second account.
+  channel list --account all --json   Read through every account in turn.
   channel view @channel
   message list @channel --since 2026-10-01 --until 2026-10-04 --json
   message search @channel "release" --json
@@ -23,6 +25,12 @@ first. Pass next_before as --before to continue the same query without overlap.
 Every command reads the existing authorization from native Telegram for macOS
 and uses it in memory. No login flow, session files or stored cursors are created.
 If there is no active local session, the command fails with a clear error.
+Commands use the first added production account by default. --account N picks another
+one by its 1-based position in the order added; testing accounts are skipped.
+--account all runs the command on each account in turn and prints {"accounts": [...]},
+one entry per account: the usual result plus its `account` position, or `error` and
+`exit_code` for an account that failed. The exit code is then the highest of those.
+Cursors belong to one account: continue a page with --account N, not all.
 `feed` includes public and private subscriptions, including archived channels.
 Its --limit applies per channel; truncated pages include next_before for use
 with `message list CHANNEL --before ID` and the same --since/--until window.
@@ -130,6 +138,10 @@ def positive_int(value: str) -> int:
     return result
 
 
+def account_choice(value: str) -> int | str:
+    return value if value == "all" else positive_int(value)
+
+
 def utc_date(value: str) -> datetime:
     try:
         result = datetime.fromisoformat(value)
@@ -203,6 +215,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     groups = parser.add_subparsers(dest="group", required=True)
     output = argparse.ArgumentParser(add_help=False)
     output.add_argument("--json", action="store_true", help="Print structured JSON to stdout.")
+    output.add_argument(
+        "--account",
+        type=account_choice,
+        default=1,
+        metavar="N|all",
+        help="Production account by position in the order added, or all (default: 1).",
+    )
 
     auth = groups.add_parser("auth", help="Check the local Telegram session.").add_subparsers(
         dest="command", required=True
@@ -288,6 +307,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     if getattr(args, "query", None) is not None and not args.query.strip():
         parser.error("search query must not be empty")
+
+    if getattr(args, "before", None) and args.account == "all":
+        parser.error("--before belongs to one account; use --account N instead of all")
 
     if not hasattr(args, "target"):
         return args
@@ -607,7 +629,7 @@ def make_client(session: MemorySession) -> TelegramClient:
     )
 
 
-def read_macos_auth() -> tuple[int, bytes]:
+def read_macos_accounts() -> list[dict[str, Any]]:
     try:
         data = json.loads(MACOS_DATA.read_bytes())
     except FileNotFoundError:
@@ -616,19 +638,21 @@ def read_macos_auth() -> tuple[int, bytes]:
         raise CLIError("Could not read local Telegram for macOS authorization.") from None
 
     accounts = data.get("accounts") if isinstance(data, dict) else None
-    if not isinstance(accounts, list):
+    if not isinstance(accounts, list) or not all(isinstance(x, dict) for x in accounts):
         raise CLIError("Unsupported Telegram for macOS account format.")
 
     if not accounts:
         raise CLIError("No active session found in local Telegram for macOS.")
 
-    if len(accounts) != 1:
-        raise CLIError("Several local Telegram accounts found; cannot determine the active one.")
-
-    account = accounts[0]
-    if not isinstance(account, dict) or account.get("isTestingEnvironment") is not False:
+    # The list follows the app's sortOrder, first added account first; `id` is a random value.
+    accounts = [x for x in accounts if x.get("isTestingEnvironment") is False]
+    if not accounts:
         raise CLIError("Expected a production Telegram account.")
 
+    return accounts
+
+
+def read_macos_auth(account: dict[str, Any]) -> tuple[int, bytes]:
     dc_id, datacenters = account.get("primaryId"), account.get("datacenters")
     if not isinstance(dc_id, int) or not isinstance(datacenters, list) or len(datacenters) % 2:
         raise CLIError("Unsupported Telegram for macOS account format.")
@@ -647,8 +671,8 @@ def read_macos_auth() -> tuple[int, bytes]:
     return dc_id, key
 
 
-async def load_session() -> MemorySession:
-    dc_id, key = read_macos_auth()
+async def load_session(account: dict[str, Any]) -> MemorySession:
+    dc_id, key = read_macos_auth(account)
     client = make_client(MemorySession())
     try:
         await client.connect()
@@ -704,20 +728,37 @@ def print_channels(channels: list[ChannelInfo]) -> None:
     Console().print(table)
 
 
-def print_result(result: Mapping[str, Any], as_json: bool) -> None:
+def print_result(
+    result: Mapping[str, Any], as_json: bool, account: int | None = None, window: str | None = None
+) -> None:
     if as_json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return
 
+    if "accounts" in result:
+        for item in result["accounts"]:
+            print(f"Account {item['account']}")
+            if "error" in item:
+                print(f"Error: {item['error']}")
+            else:
+                print_result(item, False, item["account"])
+
+            print()
+
+        return
+
     if "authorized" in result:
-        print(f"Authorized\nSource: {result['source']}\nCLI scope: {result['scope']}")
+        print(f"Authorized\nSource: {result['source']}")
+        print(f"Account: {result['account']} of {result['account_count']}")
+        print(f"CLI scope: {result['scope']}")
         return
 
     if "feed" in result:
         print(f"Subscription posts: {result['since']} to {result['until']}")
+        window = f"--since {result['since']} --until {result['until']}"
         for page in result["feed"]:
             print()
-            print_result(page, False)
+            print_result(page, False, account, window)
 
         if not result["feed"]:
             print("No posts found in this period.")
@@ -749,11 +790,21 @@ def print_result(result: Mapping[str, Any], as_json: bool) -> None:
         print("No messages found.")
 
     if result.get("has_more"):
-        print(f"\nMore results: repeat with --before {result['next_before']}")
+        before = f"--before {result['next_before']}"
+        suffix = f" --account {account}" if account else ""
+        if window:
+            print(f"\nMore results: message list {channel['id']} {before} {window}{suffix}")
+        else:
+            print(f"\nMore results: repeat with {before}{suffix}")
 
 
-async def run_command(args: argparse.Namespace) -> Mapping[str, Any]:
-    session = await load_session()
+async def run_account(
+    args: argparse.Namespace, accounts: list[dict[str, Any]], position: int
+) -> Mapping[str, Any]:
+    if position > len(accounts):
+        raise CLIError(f"No account {position}: found {len(accounts)} production account(s).")
+
+    session = await load_session(accounts[position - 1])
     client = make_client(session)
     try:
         await client.connect()
@@ -764,6 +815,8 @@ async def run_command(args: argparse.Namespace) -> Mapping[str, Any]:
             return {
                 "authorized": True,
                 "source": "Telegram for macOS",
+                "account": position,
+                "account_count": len(accounts),
                 "scope": "channels-post-comments-public-and-discussion-groups",
             }
 
@@ -810,27 +863,63 @@ async def run_command(args: argparse.Namespace) -> Mapping[str, Any]:
         await client.disconnect()
 
 
+def describe_error(error: Exception) -> tuple[str, int]:
+    if isinstance(error, errors.FloodWaitError):
+        return f"Telegram rate limit: retry in {error.seconds} seconds.", 3
+
+    if isinstance(error, CLIError):
+        return str(error), 1
+
+    if isinstance(error, errors.RPCError):
+        return f"Telegram request failed ({type(error).__name__}).", 1
+
+    # No traceback or raw exception text: either can contain private API data.
+    return f"Operation failed ({type(error).__name__}).", 1
+
+
+async def run_guarded(
+    args: argparse.Namespace, accounts: list[dict[str, Any]], position: int
+) -> Mapping[str, Any]:
+    try:
+        return await run_account(args, accounts, position)
+    except asyncio.CancelledError:
+        # Telethon cancels pending requests when a connection drops; Ctrl-C cancels this task.
+        if asyncio.current_task().cancelling():
+            raise
+
+        raise CLIError("Telegram dropped the request.") from None
+
+
+async def run_command(args: argparse.Namespace) -> Mapping[str, Any]:
+    accounts = read_macos_accounts()
+    if args.account != "all":
+        return await run_guarded(args, accounts, args.account)
+
+    results: list[dict[str, Any]] = []
+    for position in range(1, len(accounts) + 1):
+        try:
+            results.append({"account": position, **await run_guarded(args, accounts, position)})
+        except Exception as error:
+            message, code = describe_error(error)
+            results.append({"account": position, "error": message, "exit_code": code})
+
+    return {"accounts": results}
+
+
 def main() -> int:
     args = parse_args()
     # Library error logs may contain raw Telegram objects. Emit only our own errors.
     logging.getLogger("telethon").setLevel(logging.CRITICAL + 1)
     try:
         result = asyncio.run(run_command(args))
-        print_result(result, args.json)
-        return 0
-    except errors.FloodWaitError as error:
-        message, code = f"Telegram rate limit: retry in {error.seconds} seconds.", 3
-    except CLIError as error:
-        message, code = str(error), 1
-    except errors.RPCError as error:
-        message, code = f"Telegram request failed ({type(error).__name__}).", 1
+        print_result(result, args.json, args.account if args.account not in (1, "all") else None)
+        return max((item.get("exit_code", 0) for item in result.get("accounts", [])), default=0)
     except (KeyboardInterrupt, asyncio.CancelledError):
         return 130
     except BrokenPipeError:
         return 0
     except Exception as error:
-        # No traceback or raw exception text: either can contain private API data.
-        message, code = f"Operation failed ({type(error).__name__}).", 1
+        message, code = describe_error(error)
 
     if args.json:
         print(json.dumps({"error": message, "exit_code": code}), file=sys.stderr)
