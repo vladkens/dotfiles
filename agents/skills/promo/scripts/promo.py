@@ -21,8 +21,8 @@ Data lives in the private notes repo (PROMO_DIR overrides it, for tests):
 
 `add` and `edit` refuse a post that breaks a channel rule and print the rule and the first
 allowed date; --force adds it anyway. Replies and comments (--reply) are logged but never
-count toward or break a rule. `check` is for the SessionStart hook: no network, silent when
-nothing is due, never fails.
+count toward or break a rule. `check` lists today's and overdue items: no network, silent
+when nothing is due, never fails.
 """
 
 import argparse
@@ -584,13 +584,13 @@ def main():
     p.add_argument("--project")
     p.set_defaults(fn=cmd_show)
 
-    p = sub.add_parser("check", help="for the SessionStart hook: today's and overdue items")
+    p = sub.add_parser("check", help="today's and overdue items")
     p.set_defaults(fn=cmd_check)
 
     args = ap.parse_args()
 
     if args.cmd == "check":
-        # The SessionStart hook must never fail a session, whatever the data looks like.
+        # `check` must never fail, whatever the data looks like.
         with contextlib.suppress(Exception):
             cmd_check(args)
 
