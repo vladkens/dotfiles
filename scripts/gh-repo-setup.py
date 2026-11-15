@@ -17,7 +17,8 @@ What a set-up repo has:
 - main: changed only through PRs; no force-push, no deletion, nobody bypasses (you included);
   every review thread resolved before merge; the CI jobs in REPOS green before merge; no
   Copilot review (it bills the Copilot seat).
-- Release tags vX.Y.Z: never deleted or moved (CI can still create them; `v1` can move).
+- Release tags vX.Y.Z: never deleted or moved (CI can still create them; `v1` can move;
+  TEST_TAGS lists a repo's throwaway test tags, left out).
 - Safety: Dependabot alerts about vulnerable dependencies (no PRs); secret scanning that also
   blocks pushes with secrets; a private way to report vulnerabilities; CI's token read-only
   and unable to approve PRs. CI on fork PRs keeps GitHub's default: only a first-time
@@ -47,7 +48,12 @@ REPOS = {
     "twscrape": [],  # matrix
     "ghstats": ["test"],
     "apigen-ts": [],  # matrix
+    "url-normalize": [],  # matrix
+    "actions": ["blocks", "macos", "npm-build", "npm-publish", "py-build", "py-publish"],
 }
+
+# Throwaway vX.Y.Z tags a repo's own CI creates and deletes, kept out of the release tags rule.
+TEST_TAGS = {"actions": ["refs/tags/v0.0.0-test-*"]}
 
 ACTIONS_APP = 15368  # GitHub Actions, the app CI check runs come from
 
@@ -110,21 +116,23 @@ def main_rules(checks: list[str]) -> dict:
     return ruleset("main", "branch", "~DEFAULT_BRANCH", rules)
 
 
-def ruleset(name: str, target: str, ref: str, rules: list[dict]) -> dict:
+def ruleset(
+    name: str, target: str, ref: str, rules: list[dict], exclude: list[str] | None = None
+) -> dict:
     return {
         "name": name,
         "target": target,
         "enforcement": "active",
         "bypass_actors": [],
-        "conditions": {"ref_name": {"include": [ref], "exclude": []}},
+        "conditions": {"ref_name": {"include": [ref], "exclude": exclude or []}},
         "rules": rules,
     }
 
 
-# Only v*.*.*, so a moving major tag like vladkens/actions' `v1` stays movable.
-TAGS = ruleset(
-    "release tags", "tag", "refs/tags/v*.*.*", [{"type": "deletion"}, {"type": "update"}]
-)
+def tags_rules(exclude: list[str]) -> dict:
+    # Only v*.*.*, so a moving major tag like vladkens/actions' `v1` stays movable.
+    rules = [{"type": "deletion"}, {"type": "update"}]
+    return ruleset("release tags", "tag", "refs/tags/v*.*.*", rules, exclude)
 
 
 def api(path: str, method: str = "GET", body: dict | None = None, missing_ok: bool = False):
@@ -182,6 +190,7 @@ def ruleset_diff(have: dict, want: dict) -> list[str]:
 class Repo:
     def __init__(self, name: str, checks: list[str]):
         self.full, self.checks = f"{OWNER}/{name}", checks
+        self.test_tags = TEST_TAGS.get(name, [])
         self.changes: list[tuple[list[str], Callable]] = []  # (what, how to make it)
 
     def change(self, what: str | list[str], apply: Callable) -> None:
@@ -248,7 +257,7 @@ class Repo:
         )
         self.plan_ruleset(
             existing.pop("release tags", None),
-            TAGS,
+            tags_rules(self.test_tags),
             "add rule: release tags vX.Y.Z can't be deleted or moved",
         )
         return [
