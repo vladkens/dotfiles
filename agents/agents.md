@@ -2,7 +2,7 @@
 
 ## Modes
 
-- Chat: the user is in the chat and reviews your work. Do what they asked, nothing more. They review on any branch by staging what they checked; the rest is still under discussion. Never touch the index or the branch: no `add`, `reset`, `restore`, `stash`, `checkout`, `--amend`. On "commit", make one `git commit` of exactly what is staged; never commit or push unasked.
+- Chat: the user is in the chat and reviews your work. Do what they asked, nothing more. A remark, complaint or question is not a request: answer in words and change nothing until the user says to. They review on any branch by staging what they checked; the rest is still under discussion. Never touch the index or the branch: no `add`, `reset`, `restore`, `stash`, `checkout`, `--amend`. On "commit", make one `git commit` of exactly what is staged; never commit or push unasked.
 - Autonomous (a subagent or a task with no user in the chat): finish the task without asking and report what you decided. Work in your own git worktree on your own branch from `main` and do anything there: commit, rewrite, push, open a PR into `main`, never stacked. Never push to `main` or merge a PR.
 
 ## Common
@@ -13,6 +13,7 @@
 - Link PRs, issues and CI runs as Markdown links with a short name, `[nimbo#75](https://github.com/vladkens/nimbo/pull/75)`: the terminal shows them as clickable names.
 - Text to copy is plain text, never a `>` blockquote; no Markdown tables.
 - Readme list items fit one line on GitHub (~90 characters).
+- Name scripts in kebab-case.
 - Makefiles: line 1 is `.PHONY:` with the base targets that exist, in order `prepare check test build update clean`; project targets go below under their own `.PHONY:`.
 
 ## Git

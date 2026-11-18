@@ -1,7 +1,20 @@
 {
   "cleanupPeriodDays": 9999,
   "env": {
-    "DISABLE_AUTOUPDATER": "1"
+    "FORCE_HYPERLINK": "1",
+    "DISABLE_AUTOUPDATER": "1",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "320000",
+    "CARGO_TERM_QUIET": "true",
+    "MAKEFLAGS": "s",
+    "PYTEST_ADDOPTS": "-q --no-header --tb=short",
+    "RUFF_OUTPUT_FORMAT": "concise",
+    "TY_OUTPUT_FORMAT": "concise",
+    "NODE_OPTIONS": "--test-reporter=dot",
+    "GIT_CONFIG_COUNT": "2",
+    "GIT_CONFIG_KEY_0": "status.short",
+    "GIT_CONFIG_VALUE_0": "true",
+    "GIT_CONFIG_KEY_1": "status.branch",
+    "GIT_CONFIG_VALUE_1": "true"
   },
   "attribution": {
     "commit": "",
@@ -23,52 +36,27 @@
       "Bash(./vm:*)",
       "Bash(scp -F /tmp/vm-* *)",
       "Bash(ssh -F /tmp/vm-* *)",
-      "Bash(rsync -e ssh -F /tmp/vm-* *)",
-      "Bash(git push --force-with-lease:*)",
-      "Bash(git -C * push --force-with-lease:*)"
+      "Bash(rsync -e ssh -F /tmp/vm-* *)"
     ],
     "deny": [],
     "defaultMode": "auto"
   },
   "model": "opus",
-  "hooks": {
-    "SessionStart": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "uv run --script ~/.claude/skills/promo/scripts/promo.py check 2>/dev/null || true",
-            "timeout": 10
-          }
-        ]
-      }
-    ],
-    "PreToolUse": [
-      {
-        "matcher": "Bash",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "jq -c '.tool_input as $input | (.cwd // \"\") as $cwd | \"^[ \\t]*git[ \\t]+-C[ \\t]+(?<path>[^[:space:]]+)\" as $pattern | (try ($input.command | capture($pattern)) catch {}) | select((.path // \"\") as $path | $path == \".\" or $path == \"./\" or ($path | rtrimstr(\"/\")) == ($cwd | rtrimstr(\"/\"))) | {hookSpecificOutput:{hookEventName:\"PreToolUse\",updatedInput:($input | .command |= sub($pattern; \"git\"))}}'",
-            "if": "Bash(git -C *)"
-          }
-        ]
-      }
-    ]
-  },
   "statusLine": {
     "type": "command",
     "command": "~/.claude/statusline.sh",
     "padding": 0
   },
-  "enabledPlugins": {},
+  "enabledPlugins": {
+    "rust-analyzer-lsp@claude-plugins-official": true
+  },
   "extraKnownMarketplaces": {},
   "viewMode": "focus",
   "spinnerTipsEnabled": false,
   "effortLevel": "xhigh",
   "modelSettings": {
     "claude-opus-5-5": {
-      "effortLevel": "high"
+      "effortLevel": "xhigh"
     }
   },
   "autoUpdatesChannel": "stable",
@@ -82,8 +70,20 @@
   "autoMode": {
     "allow": [
       "$defaults",
-      "Driving the person's disposable UTM VMs through their VM tool (/Users/user/Code/vm/vm prepare, start, stop, exec, ssh, ssh-config, reset, status), and copying files into or out of those VMs with scp/rsync/ssh, is explicitly allowed: the person gave agents full use of these VMs, including breaking and resetting them.",
-      "Force pushes with --force-with-lease (never plain --force) to a pull-request branch (not main/master or another default branch) in the person's own GitHub repositories (vladkens/*) are explicitly allowed, for example after a rebase or a history rewrite of that branch: the person reviews PRs on GitHub and asked agents to do this without asking."
+      "Driving the person's disposable UTM VMs through their VM tool (/Users/user/Code/vm/vm prepare, start, stop, exec, ssh, ssh-config, reset, status), and copying files into or out of those VMs with scp/rsync/ssh, is explicitly allowed: the person gave agents full use of these VMs, including breaking and resetting them."
+    ]
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/sh -c 'rex __internal session-start --agent claude --feature-session-naming=false 2>/dev/null || true'",
+            "timeout": 5
+          }
+        ]
+      }
     ]
   }
 }

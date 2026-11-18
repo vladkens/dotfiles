@@ -202,8 +202,6 @@ codex = Module(
     files={
         "codex/config.toml": "~/.codex/config.toml",
         "codex/rules": "~/.codex/rules",
-        "codex/hooks.json": "~/.codex/hooks.json",
-        "codex/hooks": "~/.codex/hooks",
         "agents/agents.md": "~/.codex/AGENTS.md",
         "agents/skills/*": "~/.agents/skills",
     },

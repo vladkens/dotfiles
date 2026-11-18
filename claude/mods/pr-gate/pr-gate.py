@@ -83,6 +83,9 @@ GIT_VALUED = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-e
 PUSH_VALUED = {"-o", "--push-option", "--repo", "--receive-pack", "--exec"}
 # A push's argument that can't be known: the refspecs xargs adds, all of a command that won't parse.
 UNKNOWN = "?"
+# A git command that makes commits: in the same call as a push, its commits go out unreviewed, as
+# the gate looks at the branch before the call runs.
+COMMITS = re.compile(r"\bgit\b[^;&|\n]*?\s(commit|merge|rebase|cherry-pick|am|pull|revert)\b")
 HEADS = ("HEAD", "@")
 BASH = Parser(Language(tsbash.language()))
 EXEMPT = (
@@ -662,6 +665,7 @@ def pre() -> int:
         print(f"pr-gate: pre hook error, not blocking: {e}", file=sys.stderr)
         return 0
 
+    made = bool(COMMITS.search(pld["command"]))
     for args, path in found:
         try:
             top = Path(git("rev-parse", "--show-toplevel", cwd=path))
@@ -673,6 +677,13 @@ def pre() -> int:
         for branch, head in todo:
             try:
                 repo = Repo.open(top, branch=branch, head=head)
+                if repo and made:
+                    print(
+                        "pr-gate: commit and push in two calls: the gate reviews the branch before"
+                        " a call runs, so a commit made in the same call would go out unreviewed."
+                    )
+                    return 2
+
                 cur = repo.changes() if repo else None
                 if not cur or fingerprint(cur) in repo.st.get("passed", []):
                     continue

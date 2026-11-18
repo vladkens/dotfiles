@@ -151,6 +151,19 @@ class PreTest(Repo):
             code, _ = self.call(pg.pre, {"command": cmd, "cwd": str(self.top)})
             self.assertEqual(code, 2, cmd)
 
+    def test_denies_a_commit_and_its_push_in_one_call(self):
+        repo = pg.Repo.open(self.top)
+        repo.st["passed"] = [pg.fingerprint(repo.changes())]
+        repo.save()
+
+        for cmd in ("git commit -qam x && git push", "git add -A; git commit -m x\ngit push -q"):
+            code, out = self.call(pg.pre, {"command": cmd, "cwd": str(self.top)})
+            self.assertEqual(code, 2, cmd)
+            self.assertIn("two calls", out)
+
+        code, _ = self.call(pg.pre, {"command": "git status && git push", "cwd": str(self.top)})
+        self.assertEqual(code, 0)
+
     def test_follows_cd_after_a_comment(self):
         cmd = f"# it's fine\ncd {self.top.name} && git push"
         code, _ = self.call(pg.pre, {"command": cmd, "cwd": str(self.top.parent)})

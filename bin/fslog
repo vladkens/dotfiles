@@ -1,0 +1,323 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.13"
+# dependencies = []
+# ///
+
+"""Show new files and folders in unusual places, from the macOS FSEvents journal.
+
+Usage: fslog [--since 3h] [--grep android] [--all] [--raw]
+macOS keeps a file-level change journal for weeks; this replays it and lists
+files and folders made in the window, still on disk, outside the folders apps
+are meant to use: one line per new top folder, by time, a blank line between
+bursts. No root, no daemon.
+
+Replaying is bound by fseventsd (one core, ~30k events/s, about 30 s per busy
+day), so the top folders touched are cached in ~/.cache/fslog and later runs
+replay only what came after the last one.
+"""
+
+import argparse
+import ctypes
+import hashlib
+import os
+import re
+import subprocess
+import threading
+import time
+from collections import defaultdict
+from ctypes import CFUNCTYPE, POINTER, c_char_p, c_double, c_int32, c_size_t, c_uint32, c_uint64, c_void_p
+from pathlib import Path
+
+HOME = os.path.expanduser("~")
+CACHE = Path(os.environ.get("XDG_CACHE_HOME", f"{HOME}/.cache")) / "fslog" / "items.tsv"
+KEEP_DAYS = 60
+
+SKIP = [
+    "/private/var", "/private/tmp", "/tmp", "/var", "/System", "/dev", "/.Spotlight-V100", "/.fseventsd",
+    "~/Library/Biome", "~/Library/Metadata", "~/Library/Intents", "~/Library/Shortcuts", "~/Library/Trial",
+    "~/Library/IdentityServices", "~/Library/DuetExpertCenter", "~/Library/Daemon Containers",
+    "~/Library/Assistant", "~/Library/Suggestions", "~/Library/PersonalizationPortrait", "~/Library/Mail",
+    "~/Library/Messages", "~/Library/Safari", "~/Library/Calendars", "~/Library/Keychains", "~/Library/Accounts",
+    "~/Library/Sharing", "~/Library/HomeKit", "~/Library/CloudStorage", "~/Library/Mobile Documents",
+    "~/Library/Autosave Information", "~/Library/Logs/DiagnosticReports", "~/Library/Developer",
+    "~/Library/AppleMediaServices", "~/Library/Application Support/CrashReporter", "/Library/Keychains",
+    "/Library/Trial", "/Library/Catacomb", "/Library/Updates", "/Library/SystemMigration", "/Library/Apple",
+    "/Library/Managed Preferences", "/Library/ColorSync", "/Library/SystemExtensions", "/Users/Shared/Relocated Items",
+    "/Volumes", "/private/etc/cups", "/private/etc/localtime", "~/Library/DoNotDisturb", "~/Library/LanguageModeling",
+    "~/Library/ResponseKit", "~/Library/ContainerManager", "~/Library/Passes", "~/Library/DataDeliveryServices",
+    "~/Library/Reminders", "~/.claude.json", "~/.cache/fslog",
+    "~/.Trash", "~/.zsh_sessions", "~/.zsh_history", "~/.claude", "~/.codex",
+    "~/Desktop", "~/Downloads", "~/Pictures", "~/Movies", "~/Music", "~/Code",
+]
+SKIP_PARTS = re.compile(r"^(com\.apple\.|group\.com\.apple\.|\.GlobalPreferences|ContextStoreAgent|\.git$|__pycache__$|\.DS_Store$)")
+
+USUAL = [
+    "~/Library/Application Support", "~/Library/Caches", "~/Library/Preferences", "~/Library/Containers",
+    "~/Library/Group Containers", "~/Library/Logs", "~/Library/HTTPStorages", "~/Library/WebKit",
+    "~/Library/Saved Application State", "~/Library/Cookies", "~/Library/Application Scripts",
+    "/Library/Application Support", "/Library/Caches", "/Library/Preferences", "/Library/Logs",
+    "/Applications", "~/Applications", "/opt/homebrew", "/opt/homebrew/Cellar", "/opt/homebrew/Caskroom",
+]
+# Other places to group by: an item is a place plus one more path component.
+PLACES = USUAL + [
+    "~/.cache", "~/.config", "~/.local/share", "~/.local/state", "~/Library", "~", "/Library", "/usr/local",
+    "/opt", "/Users/Shared", "/private/etc", "",
+]
+
+CREATED, RENAMED, HISTORY_DONE, FILE_EVENTS = 0x100, 0x800, 0x10, 0x10
+
+CS = ctypes.CDLL("/System/Library/Frameworks/CoreServices.framework/CoreServices")
+CF = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+SYS = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+
+Callback = CFUNCTYPE(None, c_void_p, c_void_p, c_size_t, POINTER(c_char_p), POINTER(c_uint32), POINTER(c_uint64))
+
+CS.FSEventsGetCurrentEventId.restype = c_uint64
+# The header calls it CFAbsoluteTime but documents Unix seconds.
+CS.FSEventsGetLastEventIdForDeviceBeforeTime.argtypes = [c_int32, c_double]
+CS.FSEventsGetLastEventIdForDeviceBeforeTime.restype = c_uint64
+CS.FSEventStreamCreate.argtypes = [c_void_p, Callback, c_void_p, c_void_p, c_uint64, c_double, c_uint32]
+CS.FSEventStreamCreate.restype = c_void_p
+CS.FSEventStreamSetDispatchQueue.argtypes = [c_void_p, c_void_p]
+CS.FSEventStreamStart.argtypes = [c_void_p]
+CS.FSEventStreamStop.argtypes = [c_void_p]
+CS.FSEventStreamInvalidate.argtypes = [c_void_p]
+CS.FSEventStreamRelease.argtypes = [c_void_p]
+CF.CFStringCreateWithCString.argtypes = [c_void_p, c_char_p, c_uint32]
+CF.CFStringCreateWithCString.restype = c_void_p
+CF.CFArrayCreate.argtypes = [c_void_p, POINTER(c_void_p), ctypes.c_long, c_void_p]
+CF.CFArrayCreate.restype = c_void_p
+SYS.dispatch_queue_create.argtypes = [c_char_p, c_void_p]
+SYS.dispatch_queue_create.restype = c_void_p
+
+
+def expand(prefixes: list[str]) -> list[str]:
+    return [p.replace("~", HOME, 1) if p.startswith("~") else p for p in prefixes]
+
+
+def under(path: str, prefixes: list[str]) -> bool:
+    return any(path == p or path.startswith(p + "/") for p in prefixes)
+
+
+def place_of(path: str, places: list[str]) -> str:
+    return max((p for p in places if path.startswith(p + "/")), key=len)
+
+
+def parse_since(value: str) -> float:
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)([mhdw])", value)
+    if match:
+        unit = {"m": 60, "h": 3600, "d": 86400, "w": 604800}[match[2]]
+        return time.time() - float(match[1]) * unit
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y-%m-%d"):
+        try:
+            return time.mktime(time.strptime(value, fmt))
+        except ValueError:
+            pass
+    raise SystemExit(f"bad --since: {value} (use 3h, 2d, 1w or YYYY-MM-DD[ HH:MM])")
+
+
+def born(path: str) -> float:
+    try:
+        return os.lstat(path).st_birthtime
+    except OSError:
+        return 0
+
+
+# MARK: Journal
+
+
+def id_before(when: float) -> int:
+    dev = os.stat("/System/Volumes/Data").st_dev
+    return CS.FSEventsGetLastEventIdForDeviceBeforeTime(dev, when)
+
+
+def replay(first_id: int) -> dict[str, int]:
+    """Created or renamed-in paths since event `first_id`, each with its last event id."""
+    seen: dict[str, int] = {}
+    done = threading.Event()
+
+    @Callback
+    def on_events(_stream, _info, n, paths, flags, ids):
+        for i in range(n):
+            if flags[i] & HISTORY_DONE:
+                done.set()
+            elif flags[i] & (CREATED | RENAMED):
+                path = os.fsdecode(paths[i])
+                seen[path] = max(seen.get(path, 0), ids[i])
+
+    root = CF.CFStringCreateWithCString(None, b"/", 0x08000100)
+    callbacks = ctypes.addressof(ctypes.c_byte.in_dll(CF, "kCFTypeArrayCallBacks"))
+    roots = CF.CFArrayCreate(None, (c_void_p * 1)(root), 1, callbacks)
+    stream = CS.FSEventStreamCreate(None, on_events, None, roots, first_id, 0.1, FILE_EVENTS)
+    CS.FSEventStreamSetDispatchQueue(stream, SYS.dispatch_queue_create(b"fslog", None))
+    CS.FSEventStreamStart(stream)
+    done.wait()
+    CS.FSEventStreamStop(stream)
+    CS.FSEventStreamInvalidate(stream)
+    CS.FSEventStreamRelease(stream)
+    return seen
+
+
+def items_of(paths: dict[str, int], skip: list[str], places: list[str]) -> dict[str, int]:
+    """Fold paths into items (a place plus one component), each with its last event id."""
+    items: dict[str, int] = {}
+    for path, eid in paths.items():
+        if under(path, skip) or any(SKIP_PARTS.match(part) for part in path.split("/")):
+            continue
+
+        place = place_of(path, places)
+        item = place + "/" + path[len(place) + 1 :].split("/")[0]
+        items[item] = max(items.get(item, 0), eid)
+    return items
+
+
+# MARK: Cache
+# First line: version, key of the lists above, first and last covered event id; then "id<TAB>item".
+
+
+def cache_key() -> str:
+    lists = "\n".join(SKIP + ["|"] + PLACES + [SKIP_PARTS.pattern])
+    return hashlib.sha1(lists.encode()).hexdigest()[:12]
+
+
+def load() -> tuple[int, int, dict[str, int]]:
+    try:
+        lines = CACHE.read_text(encoding="utf-8", errors="surrogateescape").splitlines()
+    except FileNotFoundError:
+        return 0, 0, {}
+
+    head = lines[0].split("\t") if lines else []
+    if head[:2] != ["fslog-v2", cache_key()]:
+        return 0, 0, {}
+
+    items = {}
+    for line in lines[1:]:
+        eid, item = line.split("\t", 1)
+        items[item] = int(eid)
+    return int(head[2]), int(head[3]), items
+
+
+def save(start: int, last: int, items: dict[str, int]) -> None:
+    CACHE.parent.mkdir(parents=True, exist_ok=True)
+    rows = [f"fslog-v2\t{cache_key()}\t{start}\t{last}"] + [f"{i}\t{p}" for p, i in items.items()]
+    tmp = CACHE.with_suffix(".tmp")
+    tmp.write_text("\n".join(rows) + "\n", encoding="utf-8", errors="surrogateescape")
+    os.replace(tmp, CACHE)
+
+
+def touched_since(since_id: int, skip: list[str], places: list[str]) -> dict[str, int]:
+    """Items with events since `since_id`: replay only what the cache lacks."""
+    start, last, items = load()
+    now = CS.FSEventsGetCurrentEventId()
+    # A window older than the cache, or ids that went back (a reset journal), means a full replay.
+    if not items or since_id < start or now < last:
+        start, last, items = since_id, since_id, {}
+
+    for item, eid in items_of(replay(last), skip, places).items():
+        items[item] = max(items.get(item, 0), eid)
+
+    oldest = id_before(time.time() - KEEP_DAYS * 86400)
+    if oldest > start:
+        start, items = oldest, {p: i for p, i in items.items() if i >= oldest}
+
+    save(start, now, items)
+    return {p: i for p, i in items.items() if i >= since_id}
+
+
+# MARK: Output
+
+
+def sizes(paths: list[str]) -> dict[str, int]:
+    result: dict[str, int] = {}
+    for i in range(0, len(paths), 500):
+        out = subprocess.run(["du", "-sk", *paths[i : i + 500]], capture_output=True, text=True).stdout
+        for line in out.splitlines():
+            kb, path = line.split("\t", 1)
+            result[path] = int(kb) * 1024
+    return result
+
+
+def human(n: float) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit in ("B", "KB") else f"{n:.1f} {unit}"
+        n /= 1024
+    return ""
+
+
+def bursts(rows: list[dict], gap: float = 1800) -> list[list[dict]]:
+    groups: list[list[dict]] = []
+    for row in rows:
+        if not groups or row["when"] - groups[-1][-1]["when"] > gap:
+            groups.append([])
+        groups[-1].append(row)
+    return groups
+
+
+def lines(rows: list[dict]) -> list[dict]:
+    """Three or more siblings from one burst become one line."""
+    merged: list[dict] = []
+    for burst in bursts(sorted(rows, key=lambda r: r["when"])):
+        siblings: dict[str, list[dict]] = defaultdict(list)
+        for row in burst:
+            siblings[os.path.dirname(row["path"])].append(row)
+
+        for row in burst:
+            group = siblings[os.path.dirname(row["path"])]
+            if len(group) < 3:
+                merged.append(row)
+            elif row is group[0]:
+                names = [os.path.basename(r["path"]) for r in sorted(group, key=lambda r: -r["size"])]
+                more = f" and {len(names) - 3} more" if len(names) > 3 else ""
+                merged.append({**row, "size": sum(r["size"] for r in group),
+                               "path": f"{os.path.dirname(row['path'])}: {', '.join(names[:3])}{more}"})
+    return merged
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Show new files and folders in unusual places, from the FSEvents journal.")
+    parser.add_argument("--since", default="1d", help="3h, 2d, 1w or YYYY-MM-DD[ HH:MM] (default: 1d)")
+    parser.add_argument("--grep", help="only paths containing this text (case-insensitive)")
+    parser.add_argument("--all", action="store_true", help="also new folders in usual app places")
+    parser.add_argument("--raw", action="store_true", help="don't skip temp, system and project folders (no cache)")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    since = parse_since(args.since)
+    since_id = id_before(since)
+    places = expand(PLACES)
+    if args.raw:
+        touched = items_of(replay(since_id), [], places)
+    else:
+        touched = touched_since(since_id, expand(SKIP), places)
+
+    # Gone, or made before the window: an old folder that got new files, or one moved or relinked
+    # by an OS update.
+    when = {i: born(i) for i in touched}
+    new = [i for i in touched if when[i] >= since - 60]
+    usual = expand(USUAL)
+    odd = [i for i in new if place_of(i, places) not in usual]
+    shown = new if args.all else odd
+    if args.grep:
+        shown = [i for i in shown if args.grep.lower() in i.lower()]
+
+    size = sizes(shown)
+    rows = [{"when": when[i], "size": size.get(i, 0), "path": i} for i in shown]
+    fmt = "%H:%M" if time.time() - since < 86400 else "%m-%d %H:%M"
+    title = "New" if args.all else "New in unusual places"
+    print(f"{title} since {time.strftime('%Y-%m-%d %H:%M', time.localtime(since))}, still on disk:")
+    for burst in bursts(lines(rows)):
+        print()
+        for r in burst:
+            path = r["path"].replace(HOME, "~", 1)
+            print(f"{time.strftime(fmt, time.localtime(r['when']))}  {human(r['size']):>9}  {path}")
+
+    if not args.all and len(new) > len(odd):
+        print(f"\nNot shown: {len(new) - len(odd)} new items in usual app folders (--all).")
+
+
+if __name__ == "__main__":
+    main()

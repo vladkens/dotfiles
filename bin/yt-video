@@ -1,14 +1,18 @@
-#!/bin/sh
-# Usage: yt-video URL [NAME]
-#
-# Downloads a YouTube video with the best available video and audio and prints the file's
-# path. NAME sets the file name without the extension; the default is the video id.
-# Chrome's cookies get past YouTube's sign-in check.
-set -eu
-[ $# -ge 1 ] || { echo "usage: yt-video URL [NAME]" >&2; exit 2; }
-command -v yt-dlp >/dev/null || { echo "yt-dlp is required: brew install yt-dlp ffmpeg" >&2; exit 1; }
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.13"
+# dependencies = ["yt-dlp[default]"]
+# ///
+"""Downloads a YouTube video with the best available video and audio and prints the file's path.
+NAME sets the file name without the extension; the default is the video id. The cookies of the
+browser profile logged in to YouTube (by unjar) get past its sign-in check."""
 
-path=$(yt-dlp --quiet --no-warnings --cookies-from-browser chrome --no-playlist \
-  -f 'bestvideo+bestaudio/best' \
-  -o "${2:-%(id)s}.%(ext)s" --print after_move:filepath "$1")
-echo "${path#"$PWD"/}"
+import argparse
+
+from _lib.ytdlp import ytdlp
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("url")
+parser.add_argument("name", nargs="?", default="%(id)s")
+args = parser.parse_args()
+ytdlp(["-f", "bestvideo+bestaudio/best"], args.url, args.name)

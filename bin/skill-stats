@@ -1,0 +1,151 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.9"
+# dependencies = []
+# ///
+
+"""Count skill use in local Claude and Codex history.
+
+Usage: uv run --script bin/skill-stats
+Counts sessions, not calls. History can be incomplete.
+"""
+
+import json
+import re
+import sqlite3
+from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+
+HOME = Path.home()
+SKILL_PATH = re.compile(r"(?:^|/)skills/(?:\.system/)?([^/\s'\"]+)/SKILL\.md(?:[\s'\";]|$)")
+
+
+def skill_name(path):
+    match = SKILL_PATH.search(path)
+    return match.group(1) if match else None
+
+
+def record(stats, name, agent, session, timestamp):
+    if not name or not session:
+        return
+
+    entry = stats[name][agent]
+    entry["sessions"].add(session)
+    if timestamp and timestamp > entry["last"]:
+        entry["last"] = timestamp
+
+
+def claude_history(stats):
+    files = list((HOME / ".claude/projects").rglob("*.jsonl"))
+    first, last = "", ""
+    for path in files:
+        try:
+            with path.open() as stream:
+                for line in stream:
+                    try:
+                        row = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+
+                    if row.get("type") != "assistant":
+                        continue
+
+                    timestamp = row.get("timestamp", "")
+                    if timestamp:
+                        first = min(first, timestamp) if first else timestamp
+                        last = max(last, timestamp)
+
+                    content = row.get("message", {}).get("content", [])
+                    if not isinstance(content, list):
+                        continue
+
+                    for block in content:
+                        if not isinstance(block, dict) or block.get("type") != "tool_use":
+                            continue
+
+                        tool, args = block.get("name"), block.get("input") or {}
+                        name = args.get("skill") if tool == "Skill" else None
+                        if tool == "Read":
+                            name = skill_name(args.get("file_path", ""))
+
+                        record(stats, name, "Claude", row.get("sessionId"), timestamp)
+        except (OSError, UnicodeError) as error:
+            print(f"Warning: cannot read {path}: {error}")
+
+    return len(files), first, last
+
+
+def codex_history(stats):
+    path = HOME / ".codex/thread_history_1.sqlite"
+    if not path.exists():
+        return None
+
+    with sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True) as db:
+        first, last, threads = db.execute(
+            "SELECT MIN(created_at_ms), MAX(created_at_ms), COUNT(DISTINCT thread_id) FROM thread_items"
+        ).fetchone()
+        rows = db.execute(
+            "SELECT thread_id, created_at_ms, item_json FROM thread_items WHERE item_type = 'commandExecution'"
+        )
+        for session, millis, item in rows:
+            try:
+                row = json.loads(item)
+            except json.JSONDecodeError:
+                continue
+
+            if row.get("exitCode") != 0:
+                continue
+
+            # Inspect only commands that read a file, not search results or command output.
+            for action in row.get("commandActions") or []:
+                command = action.get("command", "")
+                if action.get("type") != "read" and not re.match(r"^\s*(?:cat|head|sed)\b", command):
+                    continue
+
+                timestamp = datetime.fromtimestamp(millis / 1000, timezone.utc).isoformat()
+                for match in SKILL_PATH.finditer(command):
+                    record(stats, match.group(1), "Codex", session, timestamp)
+
+    def date(value):
+        return datetime.fromtimestamp(value / 1000, timezone.utc).isoformat() if value else ""
+
+    return threads, date(first), date(last)
+
+
+def main():
+    stats = defaultdict(lambda: defaultdict(lambda: {"sessions": set(), "last": ""}))
+    installed = {}
+    for root in (HOME / ".agents/skills", HOME / ".claude/skills", HOME / ".codex/skills/.system"):
+        if not root.is_dir():
+            continue
+
+        for path in root.iterdir():
+            if not path.is_dir():
+                continue
+
+            active = (path / "SKILL.md").is_file()
+            disabled = (path / "SKILL.md.disabled").is_file()
+            if active or disabled:
+                installed[path.name] = installed.get(path.name, False) or active
+                stats[path.name]
+
+    claude_history(stats)
+    try:
+        if codex_history(stats) is None:
+            print("Warning: Codex history not found")
+    except sqlite3.Error as error:
+        print(f"Warning: cannot read Codex history: {error}")
+
+    print("Recorded sessions in local history; last date in UTC.")
+    print(f"{'Skill':30} {'Sessions':>8} {'Last used':>10}  Status")
+    for name in sorted(stats, key=lambda n: (-sum(len(stats[n][a]["sessions"]) for a in ("Claude", "Codex")), n)):
+        entry = stats[name]
+        count = sum(len(entry[agent]["sessions"]) for agent in ("Claude", "Codex"))
+        last = max(entry["Claude"]["last"], entry["Codex"]["last"])[:10] or "-"
+        status = "active" if installed.get(name) else "disabled" if name in installed else "not found"
+        print(f"{name:30} {count:8} {last:>10}  {status}")
+
+
+if __name__ == "__main__":
+    main()
