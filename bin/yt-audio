@@ -1,18 +1,17 @@
-#!/usr/bin/env -S uv run --script
-# /// script
-# requires-python = ">=3.13"
-# dependencies = ["yt-dlp[default]"]
-# ///
-"""Downloads the audio of a YouTube video as m4a (AAC, as YouTube serves it: no re-encoding) and
-prints the file's path. NAME sets the file name without the extension; the default is the video id.
-The cookies of the browser profile logged in to YouTube (by unjar) get past its sign-in check."""
+#!/bin/sh
+# Usage: yt-audio URL [NAME]
+#
+# Downloads the audio of a YouTube video as m4a (AAC, as YouTube serves it: no re-encoding) and
+# prints the file's path. NAME sets the file name without the extension; the default is the
+# video id. The default browser's cookies (by unjar) get past YouTube's sign-in check.
+set -eu
+[ $# -ge 1 ] || { echo "usage: yt-audio URL [NAME]" >&2; exit 2; }
+cookies=$(mktemp)
+trap 'rm -f "$cookies"' EXIT
+unjar youtube.com > "$cookies"
 
-import argparse
-
-from _lib.ytdlp import ytdlp
-
-parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("url")
-parser.add_argument("name", nargs="?", default="%(id)s")
-args = parser.parse_args()
-ytdlp(["-f", "bestaudio[ext=m4a]/bestaudio", "-x", "--audio-format", "m4a"], args.url, args.name)
+# yt-dlp solves YouTube's JS challenges with deno by default; node is installed instead.
+path=$(uvx --from 'yt-dlp[default]' yt-dlp --quiet --no-warnings --no-playlist \
+  --cookies "$cookies" --js-runtimes node -f 'bestaudio[ext=m4a]/bestaudio' -x --audio-format m4a \
+  -o "${2:-%(id)s}.%(ext)s" --print after_move:filepath "$1")
+echo "${path#"$PWD"/}"

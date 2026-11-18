@@ -184,10 +184,11 @@ agent_tools = Module(
 
 claude = Module(
     "claude",
-    cask=["claude-code"],
+    cask=["claude-code@latest"],
     files={
         "claude/settings.json": "~/.claude/settings.json",
         "claude/statusline.sh": "~/.claude/statusline.sh",
+        "claude/cwd.sh": "~/.claude/cwd.sh",
         "claude/keybindings.json": "~/.claude/keybindings.json",
         "agents/agents.md": "~/.claude/CLAUDE.md",
         "agents/skills/*": "~/.claude/skills",

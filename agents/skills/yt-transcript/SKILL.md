@@ -15,7 +15,7 @@ For a general summary, including “What is this video about?”, add `--summary
 
 Creating notes invokes the Codex CLI. If sandbox restrictions block its startup, use the normal approval flow to retry.
 
-Quote each URL separately. The downloader takes the cookies of the browser profile logged in to YouTube (by `unjar`, the default browser first); use `--cookies-from-browser <browser>` to select a browser. Follow the normal approval flow for network or browser access.
+Quote each URL separately. The downloader takes the cookies of the default browser's default profile (by `unjar`); use `--cookies-from-browser <browser>` to select another browser. Follow the normal approval flow for network or browser access.
 
 The downloader prefers manual subtitles and falls back to automatic subtitles. It accepts VTT and SRT tracks. Pass `--language <code>` when the user requests a particular subtitle language. The subtitle language does not determine the language of the answer.
 

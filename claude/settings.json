@@ -38,7 +38,9 @@
       "Bash(ssh -F /tmp/vm-* *)",
       "Bash(rsync -e ssh -F /tmp/vm-* *)"
     ],
-    "deny": [],
+    "deny": [
+      "Bash(gh pr merge:*)"
+    ],
     "defaultMode": "auto"
   },
   "model": "opus",
@@ -81,6 +83,16 @@
             "type": "command",
             "command": "/bin/sh -c 'rex __internal session-start --agent claude --feature-session-naming=false 2>/dev/null || true'",
             "timeout": 5
+          }
+        ]
+      }
+    ],
+    "CwdChanged": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/cwd.sh"
           }
         ]
       }

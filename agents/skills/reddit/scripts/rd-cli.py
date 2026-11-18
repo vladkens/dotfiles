@@ -71,12 +71,12 @@ ALLOWED = [
 # MARK: HTTP
 
 
-def session_cookies(browser: str, profile: str | None) -> dict[str, str]:
+def session_cookies(browser: str | None, profile: str | None) -> dict[str, str]:
     unjar = shutil.which("unjar")
     if not unjar:
         raise RuntimeError("unjar is not installed; see https://github.com/vladkens/unjar")
 
-    options = ["-b", browser, *(["-p", profile] if profile else [])]
+    options = [*(["-b", browser] if browser else []), *(["-p", profile] if profile else [])]
     result = subprocess.run(
         [unjar, "-f", "header", *options, "reddit.com"],
         capture_output=True,
@@ -93,7 +93,7 @@ def session_cookies(browser: str, profile: str | None) -> dict[str, str]:
 
 
 class Reddit:
-    def __init__(self, browser: str, profile: str | None, rss: bool):
+    def __init__(self, browser: str | None, profile: str | None, rss: bool):
         cookies = {} if rss else session_cookies(browser, profile)
         self.mode = "session" if cookies else "anonymous"
         # Reddit blocks anonymous requests with an impersonated Chrome TLS fingerprint, but
@@ -463,7 +463,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("-b", "--browser", default="helium", help="Browser for unjar.")
+    parser.add_argument("-b", "--browser", help="Browser for unjar (default: the default browser).")
     parser.add_argument("-p", "--profile", help="Browser profile for unjar (see `unjar list`).")
     parser.add_argument(
         "--rss", action="store_true", help="Skip the browser session; read listings from RSS."

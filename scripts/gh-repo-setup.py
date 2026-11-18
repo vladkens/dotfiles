@@ -8,7 +8,8 @@
 
 Sets up vladkens' public GitHub repos the same way. Without REPO it checks the repos in REPOS
 below; name any other repo (a new one, say) to check that. Prints what differs and changes
-nothing; --apply makes the changes. Safe to repeat: what already matches stays untouched.
+nothing; --apply makes the changes. Safe to repeat: what already matches stays untouched. A
+private repo gets all but secret scanning and private reports, which need it public.
 
 What a set-up repo has:
 - Features: Issues only; no Wiki, Projects tab or Discussions.
@@ -40,6 +41,14 @@ REPOS = {
     "wavo-app": ["test"],
     "nimbo": ["test"],
     "shipo": ["test (ubuntu-latest)", "test (macos-latest)", "test (windows-latest)"],  # by OS
+    "lint": ["check", "test (ubuntu-latest)", "test (macos-latest)", "test (windows-latest)"],
+    "cargo-solo": [  # by OS
+        "build (ubuntu-latest)",
+        "build (macos-latest)",
+        "build (windows-latest)",
+        "e2e (ubuntu-latest)",
+        "e2e (windows-latest)",
+    ],
     "macmon": ["test"],
     "cctrail": ["test"],
     "clankr": ["test"],
@@ -202,8 +211,8 @@ class Repo:
         if r["archived"]:
             return ["archived: skipped"]
 
-        if r["private"]:
-            return ["private: skipped (rulesets and secret scanning need a paid plan there)"]
+        # Secret scanning and private reports need a public repo; rules on a private one, GitHub Pro.
+        private = r["private"]
 
         body = {key: want for key, want, _ in SETTINGS if r.get(key) != want}
         shown = [onoff(want, what) for key, want, what in SETTINGS if key in body and what]
@@ -219,7 +228,7 @@ class Repo:
             for key in ("secret_scanning", "secret_scanning_push_protection")
             if sa.get(key, {}).get("status") != "enabled"
         }
-        if security:
+        if security and not private:
             body["security_and_analysis"] = security
             shown.append(onoff(True, "secret scanning, blocking pushes with secrets"))
 
@@ -239,10 +248,11 @@ class Repo:
                 lambda: api(f"repos/{self.full}/vulnerability-alerts", "PUT"),
             )
 
-        if not api(f"repos/{self.full}/private-vulnerability-reporting").get("enabled"):
+        reports = f"repos/{self.full}/private-vulnerability-reporting"
+        if not private and not api(reports).get("enabled"):
             self.change(
                 onoff(True, "private vulnerability reports to you"),
-                lambda: api(f"repos/{self.full}/private-vulnerability-reporting", "PUT"),
+                lambda: api(reports, "PUT"),
             )
 
         existing = {
@@ -260,9 +270,15 @@ class Repo:
             tags_rules(self.test_tags),
             "add rule: release tags vX.Y.Z can't be deleted or moved",
         )
-        return [
+        warnings = [
             f"extra rule '{n}' kept: delete it if it only repeats the main rule" for n in existing
         ]
+        if private:
+            warnings.append(
+                "private: secret scanning and private reports wait; run again when public"
+            )
+
+        return warnings
 
     def plan_ruleset(self, summary: dict | None, want: dict, created: str) -> None:
         if summary is None:

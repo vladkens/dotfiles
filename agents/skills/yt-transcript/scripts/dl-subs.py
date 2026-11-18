@@ -20,9 +20,6 @@ from urllib.parse import parse_qs, urlparse
 
 from yt_dlp import YoutubeDL
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "bin"))
-from _lib.cookies import youtube_cookies  # dotfiles' bin/_lib
-
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 LANGUAGE_RE = re.compile(r"^[A-Za-z0-9-]+$")
 TIMING_RE = re.compile(
@@ -69,7 +66,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--cookies-from-browser",
         metavar="BROWSER",
-        help="Browser to read cookies from (default: the profile logged in to YouTube, by unjar)",
+        help="Browser to read cookies from (default: the default browser, by unjar)",
     )
     parser.add_argument(
         "--language",
@@ -391,7 +388,10 @@ def main() -> int:
     cookies_dir = tempfile.TemporaryDirectory(prefix="yt-transcript-")
     cookies = None
     if not args.cookies_from_browser:
-        cookies = youtube_cookies(Path(cookies_dir.name) / "cookies.txt")
+        cookies = Path(cookies_dir.name) / "cookies.txt"
+        # Without unjar's cookies, try without: most subtitles need no sign-in.
+        if subprocess.run(["unjar", "youtube.com", "-o", str(cookies)], check=False).returncode:
+            cookies = None
 
     for url in args.urls:
         try:
