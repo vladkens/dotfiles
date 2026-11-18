@@ -5,7 +5,7 @@ description: Apply the user's established coding style to Python code. Use when 
 
 ## Names and Structure
 
-- Follow the project's formatter settings; the usual default is Ruff with a 100-column target.
+- Follow the project's formatter settings; the usual default is Ruff with a 100-column target and 4-space indents, scripts in Rust projects included.
 - Use compact domain names and familiar locals such as `cfg`, `rep`, `rs`, `qs`, `pld`, and `x`. Name operations directly without forcing a verb prefix onto an already clear name.
 - Keep packages shallow and related records, transformations, and helpers together. A helper for one workflow can stay nested in it.
 - Follow the module's public/internal naming distinction; do not automatically prefix every helper or field with `_`.

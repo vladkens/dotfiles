@@ -9,6 +9,7 @@ import argparse
 import html
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,9 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from yt_dlp import YoutubeDL
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "bin"))
+from _lib.cookies import youtube_cookies  # dotfiles' bin/_lib
 
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 LANGUAGE_RE = re.compile(r"^[A-Za-z0-9-]+$")
@@ -65,8 +69,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--cookies-from-browser",
         metavar="BROWSER",
-        default="chrome",
-        help="Browser to read cookies from (default: chrome)",
+        help="Browser to read cookies from (default: the profile logged in to YouTube, by unjar)",
     )
     parser.add_argument(
         "--language",
@@ -321,6 +324,7 @@ def process_url(
     url: str,
     output_dir: Path,
     browser: str | None,
+    cookies: Path | None,
     language: str | None = None,
     summary_language: str | None = None,
 ) -> None:
@@ -340,6 +344,11 @@ def process_url(
     }
     if browser:
         options["cookiesfrombrowser"] = (browser,)
+    elif cookies:
+        options["cookiefile"] = str(cookies)
+    # yt-dlp solves YouTube's JS challenges with deno by default.
+    if not shutil.which("deno") and shutil.which("node"):
+        options["js_runtimes"] = {"node": {}}
 
     with YoutubeDL(options) as ydl:
         info = ydl.extract_info(url, download=False)
@@ -379,10 +388,20 @@ def main() -> int:
     output_dir = (args.output_dir or default_output_dir()).expanduser().resolve()
     failures = 0
 
+    cookies_dir = tempfile.TemporaryDirectory(prefix="yt-transcript-")
+    cookies = None
+    if not args.cookies_from_browser:
+        cookies = youtube_cookies(Path(cookies_dir.name) / "cookies.txt")
+
     for url in args.urls:
         try:
             process_url(
-                url, output_dir, args.cookies_from_browser, args.language, args.summary_language
+                url,
+                output_dir,
+                args.cookies_from_browser,
+                cookies,
+                args.language,
+                args.summary_language,
             )
         except Exception as error:  # noqa: BLE001 - later URLs remain useful.
             failures += 1

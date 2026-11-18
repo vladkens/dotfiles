@@ -9,6 +9,7 @@ Examples (prefix commands with `uv run --script promo.py`):
   add wavo x 2026-11-04 "Wavo 0.1 demo video" --draft wavo/launch-post.md
   add wavo slack today "reply to Matan in the thread" --reply --link URL
   edit k3f9 --date 2026-11-05
+  schedule k3f9
   done k3f9 --link https://x.com/uid127/status/123
   drop k3f9
   list --project wavo --all
@@ -21,8 +22,10 @@ Data lives in the private notes repo (PROMO_DIR overrides it, for tests):
 
 `add` and `edit` refuse a post that breaks a channel rule and print the rule and the first
 allowed date; --force adds it anyway. Replies and comments (--reply) are logged but never
-count toward or break a rule. `check` lists today's and overdue items: no network, silent
-when nothing is due, never fails.
+count toward or break a rule. A post scheduled on the platform (`schedule`, or `add
+--scheduled`) goes out by itself: it counts toward the rules like a planned one and becomes done
+once its day is past, no questions asked. `check` lists today's and overdue items: no network,
+silent when nothing is due, never fails.
 """
 
 import argparse
@@ -43,7 +46,8 @@ DATA = DIR / "promo.jsonl"
 CHANNELS = DIR / "promo-channels.toml"
 LOCK = DIR / ".promo.lock"
 
-STATUSES = ("planned", "done", "dropped", "check")
+STATUSES = ("planned", "scheduled", "done", "dropped", "check")
+WAITING = ("planned", "scheduled", "check")  # not out yet
 FIELDS = ("id", "date", "project", "channel", "status", "reply", "what", "draft", "link", "note")
 FIELDS += ("stars_before", "stars_after")
 REQUIRED = {"id", "date", "project", "channel", "status", "what"}
@@ -279,7 +283,7 @@ def channel_info(cfg: dict, it: dict):
     info = [f"window {ch['window']}" if ch.get("window") else ""]
     info.append(f"rules checked {ch['checked']}" if ch.get("checked") else "")
     info = "; ".join(x for x in info if x)
-    if info and not it.get("reply") and it["status"] == "planned":
+    if info and not it.get("reply") and it["status"] in ("planned", "scheduled"):
         print(f"{ch.get('name', it['channel'])}: {info}")
 
 
@@ -299,6 +303,9 @@ def cmd_add(args):
         it = {"id": new_id(items), "date": parse_date(args.date), "project": args.project}
         it |= {"channel": args.channel, "status": "planned", "reply": args.reply}
         it |= {"what": args.what, "draft": args.draft}
+        if args.scheduled:
+            it["status"] = "scheduled"
+
         if args.link:
             it |= {"status": "done", "link": args.link, "stars_after": n}
         else:
@@ -332,7 +339,7 @@ def cmd_edit(args):
                 it["status"] = "planned"
 
         moved = any(it[k] != old[k] for k in ("date", "channel", "project"))
-        if moved and it["status"] in ("planned", "check"):
+        if moved and it["status"] in WAITING:
             enforce(cfg, items, it, args.force)
 
         save(items)
@@ -370,6 +377,16 @@ def cmd_done(args):
     print(msg)
 
 
+def cmd_schedule(args):
+    with locked():
+        items = load()
+        it = find(items, args.id)
+        it["status"] = "scheduled"
+        save(items)
+
+    print(f"scheduled: {label(it)} (becomes done after its day by itself)")
+
+
 def cmd_drop(args):
     with locked():
         items = load()
@@ -391,7 +408,7 @@ def cmd_rm(args):
 
 def row(x: dict) -> str:
     what = short(x["what"], WHAT_WIDTH) + (" [reply]" if x.get("reply") else "")
-    cols = [x["date"], dow(x["date"]), x["id"], f"{x['status']:<7}", f"{x['project']:<9}"]
+    cols = [x["date"], dow(x["date"]), x["id"], f"{x['status']:<9}", f"{x['project']:<9}"]
     cols += [f"{x['channel']:<24}", what]
     return "  ".join(cols)
 
@@ -407,7 +424,7 @@ def cmd_list(args):
     if args.status:
         items = [x for x in items if x["status"] == args.status]
     elif not args.all:
-        items = [x for x in items if x["date"] >= since or x["status"] in ("planned", "check")]
+        items = [x for x in items if x["date"] >= since or x["status"] in WAITING]
 
     for x in items:
         link = f"  {x['link']}" if x.get("link") else ""
@@ -452,12 +469,14 @@ def cmd_show(args):
 
         late = [x for x in its if x["status"] == "planned" and x["date"] < today]
         ahead = [x for x in its if x["status"] == "planned" and x["date"] >= today]
+        sched = [x for x in its if x["status"] == "scheduled"]
         ask = [x for x in its if x["status"] == "check"] + late
         done = [x for x in its if x["status"] == "done"]
         done = sorted(done, key=lambda x: x["date"], reverse=True)
         dropped = [x for x in its if x["status"] == "dropped"]
 
-        for title, group in (("planned", ahead), ("needs the user's answer", ask)):
+        groups = (("planned", ahead), ("scheduled", sched), ("needs the user's answer", ask))
+        for title, group in groups:
             if not group:
                 continue
 
@@ -500,7 +519,12 @@ def cmd_check(_args):
         for x in old:
             x["status"] = "check"
 
-        if ok and old:
+        # A scheduled post went out by itself once its day is past.
+        out = [x for x in items if x["status"] == "scheduled" and x["date"] < today.isoformat()]
+        for x in out:
+            x["status"] = "done"
+
+        if ok and (old or out):
             save(items)
 
     now = [x for x in items if x["status"] == "planned" and x["date"] == today.isoformat()]
@@ -544,6 +568,7 @@ def main():
     p.add_argument("--draft", help="path relative to the notes repo")
     p.add_argument("--reply", action="store_true", help="a reply or comment: logged, no rules")
     p.add_argument("--link", help="already out: log it as done with this link")
+    p.add_argument("--scheduled", action="store_true", help="already scheduled on the platform")
     p.add_argument("--force", action="store_true", help="add even if it breaks a rule")
     p.set_defaults(fn=cmd_add)
 
@@ -563,6 +588,10 @@ def main():
     p.add_argument("--link")
     p.add_argument("--date", help="when it actually went out")
     p.set_defaults(fn=cmd_done)
+
+    p = sub.add_parser("schedule", help="scheduled on the platform: becomes done by itself")
+    p.add_argument("id")
+    p.set_defaults(fn=cmd_schedule)
 
     p = sub.add_parser("drop", help="mark as dropped (not going out)")
     p.add_argument("id")
