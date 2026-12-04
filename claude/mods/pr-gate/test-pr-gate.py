@@ -12,6 +12,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -350,6 +351,67 @@ class ReviewTest(Repo):
         self.review("- app.py:1: prints to stdout\nVERDICT: FIX")
 
         self.assertEqual((self.skip("fine")[0], self.push()), (1, 2))
+
+    def test_answers_at_once_while_another_review_runs(self):
+        codex = mock.Mock(side_effect=AssertionError("a second review ran"))
+        with pg.Repo.open(self.top).locked(), mock.patch.object(pg, "codex", codex):
+            code, out = self.call(lambda: pg.run(pg.Repo.open(self.top)), "")
+            skipped = self.call(lambda: pg.run(pg.Repo.open(self.top), why="a revert"), "")[0]
+
+        self.assertEqual((code, skipped, self.push()), (1, 1, 2))
+        self.assertIn("a review of feat runs already, for 0m", out)
+
+    def test_says_when_codex_starts_and_holds_the_branch_till_it_ends(self):
+        """The script as the mod runs it: a line on stderr once Codex starts, where the mod
+        answers, and another review of the branch meanwhile only says that one runs."""
+        bin_ = Path(self.tmp.name) / "bin"
+        bin_.mkdir()
+        gate = bin_ / "gate"
+        codex = bin_ / "codex"
+        codex.write_text(
+            '#!/bin/sh\nout=""\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && out=$2; shift; done\n'
+            f'while [ ! -e "{gate}" ]; do sleep 0.05; done\necho "VERDICT: OK" > "$out"\n'
+        )
+        codex.chmod(0o755)
+        self.addCleanup(gate.touch)
+        env = {**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}", "GIT_SSH_COMMAND": "false"}
+        cmd = [sys.executable, pg.__file__, "review"]
+        pipes = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True}
+        first = subprocess.Popen(cmd, cwd=self.top, env=env, **pipes)
+        self.addCleanup(first.kill)
+
+        line = first.stderr.readline()
+        second = subprocess.run(cmd, cwd=self.top, env=env, timeout=60, **pipes)
+        pushed = self.push()
+        gate.touch()
+        out, _ = first.communicate(timeout=60)
+
+        self.assertEqual(line, "pr-gate: quick review of 1 changed lines…\n")
+        self.assertEqual((second.returncode, pushed), (1, 2))
+        self.assertIn("a review of feat runs already", second.stdout)
+        self.assertEqual((first.returncode, self.push()), (0, 0))
+        self.assertIn("Codex's quick review found nothing", out)
+
+    def test_reads_the_state_a_review_saved_meanwhile(self):
+        repo = pg.Repo.open(self.top)
+        self.review("VERDICT: OK")
+
+        codex = mock.Mock(side_effect=AssertionError("reviewed again"))
+        with mock.patch.object(pg, "codex", codex):
+            code, out = self.call(lambda: pg.run(repo), "")
+
+        self.assertEqual(
+            (code, out), (0, "pr-gate: these changes have passed already. Push again.\n")
+        )
+
+    def test_reviews_the_commit_it_records_not_head(self):
+        codex = mock.Mock(return_value=("VERDICT: OK", ""))
+        with mock.patch.object(pg, "codex", codex):
+            self.call(lambda: pg.run(pg.Repo.open(self.top)), "")
+
+        head = self.git("rev-parse", "HEAD")
+        self.assertIn(f"git diff origin/main...{head} -- app.py", codex.call_args.args[1])
+        self.assertEqual(pg.Repo.open(self.top).st["last"]["commit"], head)
 
 
 class PushesTest(unittest.TestCase):

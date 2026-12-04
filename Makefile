@@ -13,7 +13,6 @@ apply: # apply the plan on this machine
 
 test:
 	/usr/bin/python3 dotsync/test_engine.py
-	uv run --script claude/mods/account-switch/test-account-switch.py
+	uv run --script claude/account-switch/test-account-switch.py
 	uv run --script claude/mods/pr-gate/test-pr-gate.py
-	claude plugin test claude/mods/account-switch
 	claude plugin test claude/mods/pr-gate

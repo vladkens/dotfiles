@@ -7,6 +7,8 @@ description: Draft or post a concise reply to a GitHub comment. Use when the use
 
 Write the next natural turn in an existing GitHub conversation.
 
+The reply goes out as the user's own text: follow the write-as-me skill.
+
 ## Gather Context
 
 1. Resolve the issue, pull request, or review thread from the supplied URL, number, or current branch.
@@ -26,6 +28,7 @@ Write the next natural turn in an existing GitHub conversation.
 - Do not restate the issue, pull request, or comment being answered. Mention existing context only when the reply would otherwise be unclear.
 - Do not invent facts, commitments, explanations, or next steps.
 - Avoid headings, lists, generic thanks, and formal filler unless the content requires them.
+- When the reply names one of the user's own projects (github.com/vladkens/*), link it at its first mention, as `[trivm](https://github.com/vladkens/trivm)`, so the projects cross-reference each other.
 
 ## Examples
 

@@ -197,6 +197,7 @@ Format rules:
 4. No separate Contributors section. Attribution goes inline as `(by @username)` on the relevant item only.
 5. Write in English only.
 6. If no user-facing or release-worthy maintenance changes are found, say so and ask the user what to include.
+7. In a release PR (`release: vX.Y.Z`), also delete the done (`[x]`) items from `docs/roadmap.md`: the roadmap lists only what is left to do.
 
 ## CI integration note
 

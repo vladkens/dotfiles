@@ -13,6 +13,10 @@ Copy, don't invent: the standard is what the sibling repos already do. Before wr
 read the closest siblings (`lodka`, `macmon` for a CLI on Homebrew; `awake` for an app; `nimbo`,
 `shipo`, `wavo` for crates) and match them; a difference needs a reason the project forces.
 
+Text written to the repo, its PRs and issues links each of the user's own projects it names
+(github.com/vladkens/*) at its first mention, `[lodka](https://github.com/vladkens/lodka)`, so the
+projects cross-reference each other.
+
 ## 1. Repo settings
 
 - Add the repo to `REPOS` in `~/Code/dotfiles/scripts/gh-repo-setup.py` with the CI jobs every PR

@@ -7,7 +7,6 @@
 """Tests for account-switch.py with a fake Keychain and a temporary home."""
 
 import argparse
-import fcntl
 import importlib.util
 import io
 import json
@@ -27,7 +26,6 @@ spec.loader.exec_module(sw)
 
 SW = {"accountUuid": "a-sw", "organizationUuid": "o-sw", "emailAddress": "me@work"}
 PERSONAL = {"accountUuid": "a-me", "organizationUuid": "o-me", "emailAddress": "me@home"}
-FULL = [{"kind": "five_hour", "percentUsed": 97, "resetsAt": "2099-01-01T00:00:00Z"}]
 LOW = [{"kind": kind, "percentUsed": 20, "resetsAt": "2099-01-01T00:00:00Z"} for kind in sw.WINDOWS]
 
 
@@ -121,113 +119,8 @@ class Home(unittest.TestCase):
         if sw.same_account(saved["oauthAccount"], self.live_account()):
             self.keychain[(sw.LIVE, "me")]["claudeAiOauth"].update(metadata)
 
-    def measure(self, limits: list[dict]) -> int | None:
-        with mock.patch("sys.stdin", io.StringIO(json.dumps(limits))):
-            return sw.cmd_measure(None)
-
     def live_account(self) -> dict:
         return json.loads(sw.CONFIG.read_text())["oauthAccount"]
-
-
-class PickTest(unittest.TestCase):
-    def test_full_window_moves_to_the_next_account_with_room(self):
-        full = {}
-        limits = [{"kind": "five_hour", "percentUsed": 97.5, "resetsAt": "2026-10-18T15:00:00Z"}]
-        self.assertEqual(sw.pick("sw", limits, ["sw", "personal"], full, 0), "personal")
-        self.assertEqual(full["sw"], {"five_hour": 1792335600})
-
-    def test_weekly_window_counts_and_other_kinds_do_not(self):
-        weekly = [{"kind": "seven_day", "percentUsed": 99, "resetsAt": "2026-10-20T00:00:00Z"}]
-        spend = [{"kind": "spend_limit", "percentUsed": 100}]
-        self.assertEqual(sw.pick("sw", weekly, ["sw", "personal"], {}, 0), "personal")
-        self.assertEqual(sw.pick("sw", spend, ["sw", "personal"], {}, 0), "sw")
-
-    def test_stays_when_no_other_account_has_room(self):
-        full = {"personal": 2000}
-        limits = [{"kind": "five_hour", "percentUsed": 98, "resetsAt": "2026-10-18T15:00:00Z"}]
-        self.assertEqual(sw.pick("sw", limits, ["sw", "personal"], full, 1000), "sw")
-
-    def test_returns_to_the_first_account_once_its_window_reset(self):
-        full = {"sw": 1000}
-        limits = [{"kind": "five_hour", "percentUsed": 40}]
-        self.assertEqual(sw.pick("personal", limits, ["sw", "personal"], full, 999), "personal")
-        self.assertEqual(sw.pick("personal", limits, ["sw", "personal"], full, 1001), "sw")
-
-    def test_partial_reading_keeps_the_other_blocked_window(self):
-        full = {"sw": {"five_hour": 2000}}
-        weekly = [{"kind": "seven_day", "percentUsed": 20}]
-        self.assertEqual(sw.pick("sw", weekly, ["sw", "personal"], full, 1000), "personal")
-        self.assertEqual(full["sw"], {"five_hour": 2000})
-
-    def test_only_a_reported_window_is_cleared(self):
-        full = {"sw": {"five_hour": 2000, "seven_day": 3000}}
-        limits = [{"kind": "five_hour", "percentUsed": 20}]
-        self.assertEqual(sw.pick("sw", limits, ["sw", "personal"], full, 1000), "personal")
-        self.assertEqual(full["sw"], {"seven_day": 3000})
-
-    def test_partial_reading_does_not_shorten_another_windows_block(self):
-        full = {"sw": {"seven_day": 3000}}
-        limits = [{"kind": "five_hour", "percentUsed": 100, "resetsAt": "1970-01-01T00:33:20Z"}]
-        sw.pick("sw", limits, ["sw", "personal"], full, 1000)
-        self.assertEqual(sw.full_until(full["sw"]), 3000)
-
-    def test_legacy_block_survives_partial_data_but_not_a_complete_verified_reading(self):
-        full = {"sw": 2000}
-        sw.pick("sw", LOW[:1], ["sw", "personal"], full, 1000)
-        self.assertEqual(full["sw"], {"legacy": 2000})
-        sw.pick("sw", LOW, ["sw", "personal"], full, 1000)
-        self.assertNotIn("sw", full)
-
-    def test_missing_window_expires_at_its_own_reset(self):
-        full = {"sw": {"five_hour": 1000, "seven_day": 2000}}
-        self.assertEqual(sw.pick("sw", [], ["sw", "personal"], full, 1001), "personal")
-        self.assertEqual(full["sw"], {"seven_day": 2000})
-        self.assertEqual(sw.pick("sw", [], ["sw", "personal"], full, 2001), "sw")
-
-    def test_reserve_uses_plan_capacity_when_both_accounts_exceed_the_threshold(self):
-        usage = {"sw": windows(95, 17), "personal": windows(14, 99)}
-        full = {"personal": {"seven_day": 5000}}
-        weights = {"sw": 1.25, "personal": 20}
-        self.assertEqual(
-            sw.pick("sw", usage["sw"], list(usage), full, 1000, usage, weights), "personal"
-        )
-
-    def test_normal_priority_wins_before_reserves_are_needed(self):
-        usage = {"sw": windows(20, 20), "personal": windows(20, 20)}
-        self.assertEqual(
-            sw.pick("personal", usage["personal"], list(usage), {}, 1000, usage, {"personal": 20}),
-            "sw",
-        )
-
-    def test_a_larger_plan_with_an_exhausted_window_has_no_reserve(self):
-        for used in (windows(100, 97), windows(14, 100)):
-            usage = {"sw": windows(99, 17), "personal": used}
-            full = {"personal": {"seven_day": 5000}}
-            self.assertEqual(
-                sw.pick("sw", usage["sw"], list(usage), full, 1000, usage, {"personal": 20}),
-                "sw",
-            )
-
-    def test_unknown_window_is_not_counted_as_reserve(self):
-        usage = {"sw": windows(99, 17), "personal": windows(14, 97)[1:]}
-        full = {"personal": {"seven_day": 5000}}
-        self.assertEqual(
-            sw.pick("sw", usage["sw"], list(usage), full, 1000, usage, {"personal": 20}), "sw"
-        )
-
-    def test_small_reserve_differences_do_not_make_accounts_oscillate(self):
-        usage = {"sw": windows(95, 20), "personal": windows(94, 20)}
-        full = {"personal": {"five_hour": 5000}}
-        self.assertEqual(sw.pick("sw", usage["sw"], list(usage), full, 1000, usage), "sw")
-        usage["personal"] = windows(93, 20)
-        self.assertEqual(sw.pick("sw", usage["sw"], list(usage), full, 1000, usage), "personal")
-
-    def test_equal_reserves_keep_the_current_account(self):
-        usage = {"sw": windows(95, 20), "personal": windows(95, 20)}
-        full = {"sw": {"five_hour": 5000}}
-        self.assertEqual(
-            sw.pick("personal", usage["personal"], list(usage), full, 1000, usage), "personal"
-        )
 
 
 class SubscriptionTest(unittest.TestCase):
@@ -295,427 +188,106 @@ class SwitchTest(Home):
 
         self.assertEqual(self.keychain[(sw.LIVE, "me")], before)
 
-    def test_measure_switches_and_then_waits_for_sessions_to_follow(self):
+    def test_other_profiles_are_left_alone(self):
         self.log_in(SW, "sw")
-        self.usage = FULL
-
-        self.assertEqual(self.measure(FULL), sw.RETRY)
-        self.assertEqual(self.live_account(), PERSONAL)
-
-        # A reading right after the switch may still be the old account's: it is ignored.
-        self.assertEqual(self.measure([{"kind": "five_hour", "percentUsed": 99}]), sw.RETRY)
-        state = json.loads(sw.STATE.read_text())
-        self.assertEqual(list(state["full"]), ["sw"])
-
-    def test_measure_skips_while_another_session_decides(self):
-        self.log_in(SW, "sw")
-
-        with sw.STATE.with_suffix(".lock").open("a") as f:
-            fcntl.flock(f, fcntl.LOCK_EX)
-            self.assertEqual(self.measure(FULL), sw.RETRY)
+        with (
+            mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "/elsewhere"}),
+            mock.patch("sys.argv", ["x", "use", "personal"]),
+        ):
+            self.assertRaises(SystemExit, sw.main)
 
         self.assertEqual(self.live_account(), SW)
 
-    def test_same_hint_is_processed_after_settle_without_a_new_response(self):
-        self.log_in(SW, "sw")
-        self.usage = FULL
-        self.write_state(json.dumps({"switchedAt": 1000}))
-        with mock.patch.object(sw.time, "time", return_value=1030):
-            self.assertEqual(self.measure(FULL), sw.RETRY)
 
-        with mock.patch.object(sw.time, "time", return_value=1061):
-            self.assertEqual(self.measure(FULL), sw.RETRY)
-
-        self.assertEqual(self.live_account(), PERSONAL)
-        state = json.loads(sw.STATE.read_text())
-        self.assertIn("five_hour", state["full"]["sw"])
-
-    def test_a_delayed_sw_hint_does_not_block_personal(self):
-        self.log_in(PERSONAL, "me")
-        self.write_state(json.dumps({"full": {"sw": 5000}, "switchedAt": 1000}))
-        with mock.patch.object(sw.time, "time", return_value=1061):
-            self.assertIsNone(self.measure(FULL))
-
-        state = json.loads(sw.STATE.read_text())
-        self.assertNotIn("personal", state["full"])
-        self.assertEqual(self.live_account(), PERSONAL)
-
-    def test_profile_mismatch_does_not_assign_usage_to_the_config_account(self):
-        self.log_in(PERSONAL, "sw-old")
-        with mock.patch.object(sw, "oauth_get", wraps=self.oauth_get) as request:
-            self.assertEqual(self.measure(FULL), sw.RETRY)
-
-        self.assertEqual(request.call_count, 1)
-        self.assertNotIn("full", json.loads(sw.STATE.read_text()))
-        self.assertEqual(self.live_account(), PERSONAL)
-
-    def test_login_change_during_request_discards_the_result(self):
+class PollTest(Home):
+    def setUp(self):
+        super().setUp()
         self.log_in(SW, "sw")
 
-        def change_login(account, token, state):
-            self.log_in(PERSONAL, "me")
-            return FULL
-
-        with mock.patch.object(sw, "verified_usage", side_effect=change_login):
-            self.assertEqual(self.measure(FULL), sw.RETRY)
-
-        self.assertNotIn("full", json.loads(sw.STATE.read_text()))
-        self.assertEqual(self.live_account(), PERSONAL)
-
-    def test_switch_checks_expected_login_under_its_lock(self):
-        self.log_in(PERSONAL, "me")
-        self.assertFalse(sw.switch("sw", expected=(SW, "at-sw")))
-        self.assertEqual(self.live_account(), PERSONAL)
-
-    def test_usage_failure_preserves_full_and_retries_after_backoff(self):
-        self.log_in(SW, "sw")
-        before = {"personal": 5000}
-        self.write_state(json.dumps({"full": before}))
+    def fail(self, reading: dict, now: float, error: sw.UsageUnavailable) -> None:
         with (
-            mock.patch.object(sw.time, "time", return_value=1000),
-            mock.patch.object(sw, "oauth_get", side_effect=sw.UsageUnavailable("throttled", 300)),
+            mock.patch.object(sw.time, "time", return_value=now),
+            mock.patch.object(sw, "oauth_get", side_effect=error),
+            self.assertRaises(sw.UsageUnavailable),
         ):
-            self.assertEqual(self.measure(FULL), sw.RETRY)
+            sw.poll_usage(SW, "at-sw", reading)
 
+    def test_a_failed_request_waits_for_its_retry_delay(self):
+        reading = {}
+        self.fail(reading, 1000, sw.UsageUnavailable("throttled", 300))
+        self.assertEqual(reading["usageRetryAt"], 1300)
         with (
             mock.patch.object(sw.time, "time", return_value=1299),
             mock.patch.object(sw, "oauth_get") as request,
         ):
-            self.assertEqual(self.measure(FULL), sw.RETRY)
+            self.assertIsNone(sw.poll_usage(SW, "at-sw", reading))
             request.assert_not_called()
 
-        state = json.loads(sw.STATE.read_text())
-        self.assertEqual(state["full"], before)
-        self.assertEqual(state["usage"]["sw"]["usageRetryAt"], 1300)
         with mock.patch.object(sw.time, "time", return_value=1300):
-            self.assertIsNone(self.measure(FULL))
+            self.assertEqual(sw.poll_usage(SW, "at-sw", reading), LOW)
 
-    def test_rate_limits_back_off_silently_across_calls_without_switching(self):
-        self.log_in(SW, "sw")
-        before = {"personal": 50_000}
-        self.write_state(json.dumps({"full": before}))
-        now = 1000
+    def test_rate_limits_grow_the_backoff_up_to_its_cap(self):
+        reading, now = {}, 1000
         for delay in (300, 450, 675, 1012.5, 1518.75, 1800, 1800):
-            with (
-                mock.patch.object(sw.time, "time", return_value=now),
-                mock.patch.object(
-                    sw, "oauth_get", side_effect=sw.UsageUnavailable("HTTP 429", rate_limited=True)
-                ) as request,
-                mock.patch("sys.stdout", new_callable=io.StringIO) as stdout,
-                mock.patch("sys.stderr", new_callable=io.StringIO) as stderr,
-            ):
-                self.assertEqual(self.measure(FULL), sw.RETRY)
-
-            request.assert_called_once()
-            self.assertEqual(stdout.getvalue(), "")
-            self.assertEqual(stderr.getvalue(), "")
-            state = json.loads(sw.STATE.read_text())
-            self.assertEqual(state["usage"]["sw"]["usageRetryAt"], now + delay)
-            self.assertEqual(state["full"], before)
-            self.assertEqual(self.live_account(), SW)
-
-            # Another session waking just before the deadline must not request or grow backoff.
-            with (
-                mock.patch.object(sw.time, "time", return_value=now + delay - 1),
-                mock.patch.object(sw, "oauth_get") as request,
-            ):
-                self.assertEqual(self.measure(FULL), sw.RETRY)
-                request.assert_not_called()
-
-            self.assertEqual(json.loads(sw.STATE.read_text()), state)
+            self.fail(reading, now, sw.UsageUnavailable("HTTP 429", rate_limited=True))
+            self.assertEqual(reading["usageRetryAt"], now + delay)
             now += delay
 
     def test_rate_limit_respects_a_server_delay_longer_than_the_backoff_cap(self):
-        self.log_in(SW, "sw")
-        self.write_state(json.dumps({"usageBackoff": 1518.75}))
-        with (
-            mock.patch.object(sw.time, "time", return_value=1000),
-            mock.patch.object(
-                sw,
-                "oauth_get",
-                side_effect=sw.UsageUnavailable("HTTP 429", 3600, rate_limited=True),
-            ),
-        ):
-            self.assertEqual(self.measure(FULL), sw.RETRY)
+        reading = {"usageBackoff": 1518.75}
+        self.fail(reading, 1000, sw.UsageUnavailable("HTTP 429", 3600, rate_limited=True))
+        self.assertEqual(reading["usageRetryAt"], 4600)
+        self.assertEqual(reading["usageBackoff"], 1800)
 
-        state = json.loads(sw.STATE.read_text())
-        self.assertEqual(state["usage"]["sw"]["usageRetryAt"], 4600)
-        self.assertEqual(state["usage"]["sw"]["usageBackoff"], 1800)
-
-    def test_success_clears_rate_limit_backoff_and_error(self):
-        self.log_in(SW, "sw")
-        self.write_state(json.dumps({"usageBackoff": 1800, "usageError": "HTTP 429"}))
+    def test_success_clears_the_backoff_and_error(self):
+        reading = {"usageBackoff": 1800, "usageError": "HTTP 429"}
         with mock.patch.object(sw.time, "time", return_value=1000):
-            self.assertIsNone(self.measure(LOW))
+            self.assertEqual(sw.poll_usage(SW, "at-sw", reading), LOW)
 
-        state = json.loads(sw.STATE.read_text())["usage"]["sw"]
-        self.assertNotIn("usageBackoff", state)
-        self.assertNotIn("usageError", state)
-        self.assertEqual(state["usageRetryAt"], 1060)
+        self.assertNotIn("usageBackoff", reading)
+        self.assertNotIn("usageError", reading)
+        self.assertEqual(reading["usageRetryAt"], 1060)
+        self.fail(reading, 1060, sw.UsageUnavailable("HTTP 429", rate_limited=True))
+        self.assertEqual(reading["usageRetryAt"], 1360)
 
-        with (
-            mock.patch.object(sw.time, "time", return_value=1060),
-            mock.patch.object(
-                sw, "oauth_get", side_effect=sw.UsageUnavailable("HTTP 429", rate_limited=True)
-            ),
-        ):
-            self.assertEqual(self.measure(LOW), sw.RETRY)
+    def test_other_errors_do_not_grow_the_backoff(self):
+        reading = {}
+        self.fail(reading, 1000, sw.UsageUnavailable("HTTP 401"))
+        self.assertNotIn("usageBackoff", reading)
+        self.assertEqual(reading["usageError"], "HTTP 401")
+        self.assertEqual(reading["usageRetryAt"], 1060)
 
-        self.assertEqual(json.loads(sw.STATE.read_text())["usage"]["sw"]["usageRetryAt"], 1360)
-
-    def test_other_usage_errors_remain_visible_without_growing_backoff(self):
-        self.log_in(SW, "sw")
-        with (
-            mock.patch.object(sw.time, "time", return_value=1000),
-            mock.patch.object(sw, "oauth_get", side_effect=sw.UsageUnavailable("HTTP 401")),
-            mock.patch("sys.stderr", new_callable=io.StringIO) as stderr,
-        ):
-            self.assertEqual(self.measure(LOW), sw.RETRY)
-
-        self.assertEqual(stderr.getvalue(), "HTTP 401\n")
-        state = json.loads(sw.STATE.read_text())["usage"]["sw"]
-        self.assertNotIn("usageBackoff", state)
-        self.assertEqual(state["usageRetryAt"], 1060)
-
-    def test_status_shows_silent_rate_limit_and_when_it_can_retry(self):
-        self.log_in(SW, "sw")
-        with (
-            mock.patch.object(sw.time, "time", return_value=1000),
-            mock.patch.object(
-                sw, "oauth_get", side_effect=sw.UsageUnavailable("HTTP 429", rate_limited=True)
-            ),
-        ):
-            self.assertEqual(self.measure(LOW), sw.RETRY)
-
-        for now in (1001, 1300):
-            with (
-                mock.patch.object(sw.time, "time", return_value=now),
-                mock.patch.object(
-                    sw, "oauth_get", side_effect=sw.UsageUnavailable("HTTP 429", rate_limited=True)
-                ),
-                mock.patch("sys.stdout", new_callable=io.StringIO) as stdout,
-            ):
-                sw.cmd_status(None)
-
-            self.assertIn("HTTP 429", stdout.getvalue())
-            self.assertIn("Next attempt after", stdout.getvalue())
-
-    def test_verified_profile_is_reused_only_for_the_same_token(self):
-        self.log_in(SW, "sw")
-        state = {}
-        with mock.patch.object(sw, "oauth_get", wraps=self.oauth_get) as request:
-            sw.verified_usage(SW, "at-sw", state)
-            sw.verified_usage(SW, "at-sw", state)
-            sw.verified_usage(SW, "at-new", state)
-
-        self.assertEqual(
-            [call.args[0] for call in request.call_args_list],
-            ["profile", "usage", "usage", "profile", "usage"],
-        )
-        self.assertNotIn("at-sw", json.dumps(state))
-        self.assertNotIn("at-new", json.dumps(state))
-
-    def test_malformed_profile_preserves_existing_blocks(self):
-        self.log_in(SW, "sw")
-        full = {"sw": {"five_hour": 5000}}
-        for profile in ({}, {"account": []}, {"account": {"uuid": "a-sw"}, "organization": {}}):
-            with self.subTest(profile=profile):
-                self.write_state(json.dumps({"full": full}))
-                with mock.patch.object(sw, "oauth_get", return_value=profile):
-                    self.assertEqual(self.measure(FULL), sw.RETRY)
-
-                self.assertEqual(json.loads(sw.STATE.read_text())["full"], full)
-
-    def test_malformed_usage_cannot_clear_a_block_or_switch_accounts(self):
-        self.log_in(SW, "sw")
-        full = {"sw": {"five_hour": 5000}}
-        profile = self.oauth_get("profile", "at-sw")
-        for usage in (
-            {},
-            {"five_hour": {"utilization": 20, "resets_at": "bad"}},
-            {"five_hour": {"utilization": float("nan")}},
-            {"five_hour": {"utilization": "20"}},
-            {"five_hour": None},
-        ):
-            with self.subTest(usage=usage):
-                self.write_state(json.dumps({"full": full}))
-                with mock.patch.object(sw, "oauth_get", side_effect=[profile, usage]):
-                    self.assertEqual(self.measure(FULL), sw.RETRY)
-
-                self.assertEqual(json.loads(sw.STATE.read_text())["full"], full)
-                self.assertEqual(self.live_account(), SW)
-
-    def test_other_profiles_are_left_alone(self):
-        self.log_in(SW, "sw")
-
-        for argv in (["x", "measure"], ["x", "use", "personal"]):
-            env = {"CLAUDE_CONFIG_DIR": "/elsewhere"}
-            with (
-                mock.patch.dict(os.environ, env),
-                mock.patch("sys.argv", argv),
-                mock.patch("sys.stdin", io.StringIO(json.dumps(FULL))),
-            ):
-                if argv[1] == "measure":
-                    sw.main()
-                else:
-                    self.assertRaises(SystemExit, sw.main)
-
-        self.assertEqual(self.live_account(), SW)
-
-
-class ReserveSwitchTest(Home):
-    def setUp(self):
-        super().setUp()
+    def test_a_token_of_another_account_is_not_read_as_this_ones(self):
         self.save("sw", SW, "sw-old")
-        self.save("personal", PERSONAL, "me")
-        self.log_in(SW, "sw")
-        self.set_plan("sw", "team", "default_raven")
-        self.set_plan("personal", "max", "default_claude_max_20x")
-        self.usage_by_token = {"at-sw": windows(99, 17), "at-me": windows(14, 97)}
-        self.write_state(
-            json.dumps({"full": {"sw": {"five_hour": 5000}, "personal": {"seven_day": 6000}}})
-        )
-
-    def snapshot(self):
         with (
-            mock.patch.object(sw.time, "time", return_value=1000),
-            mock.patch("sys.stdout", io.StringIO()),
+            mock.patch.object(sw, "oauth_get", wraps=self.oauth_get) as request,
+            self.assertRaisesRegex(sw.UsageUnavailable, "disagree"),
         ):
-            sw.cmd_status(None)
+            sw.poll_usage(PERSONAL, "at-sw-old", {})
 
-    def test_switches_to_personal_reserve_and_returns_to_work_after_reset(self):
-        with mock.patch.object(sw.time, "time", return_value=1000):
-            self.assertEqual(self.measure([]), sw.RETRY)
+        self.assertEqual(request.call_count, 1)
 
-        self.assertEqual(self.live_account(), PERSONAL)
-        with mock.patch.object(sw.time, "time", return_value=1061):
-            self.assertEqual(self.measure([]), sw.RETRY)
-
-        self.assertEqual(self.live_account(), PERSONAL)
-        self.usage_by_token["at-sw"] = windows(0, 17)
-        with mock.patch.object(sw.time, "time", return_value=1122):
-            self.assertEqual(self.measure([]), sw.RETRY)
-
-        self.assertEqual(self.live_account(), SW)
-
-    def test_status_cache_can_trigger_switch_without_another_usage_request(self):
-        self.snapshot()
-        with (
-            mock.patch.object(sw.time, "time", return_value=1001),
-            mock.patch.object(sw, "oauth_get") as request,
+    def test_malformed_answers_keep_the_last_reading(self):
+        profile = self.oauth_get("profile", "at-sw")
+        for answers in (
+            [{}],
+            [{"account": []}],
+            [{"account": {"uuid": "a-sw"}, "organization": {}}],
+            [profile, {}],
+            [profile, {"five_hour": {"utilization": 20, "resets_at": "bad"}}],
+            [profile, {"five_hour": {"utilization": float("nan")}}],
+            [profile, {"five_hour": {"utilization": "20"}}],
+            [profile, {"five_hour": None}],
         ):
-            self.assertEqual(self.measure([]), sw.RETRY)
+            with self.subTest(answers=answers):
+                reading = {"limits": LOW, "checkedAt": 900}
+                with (
+                    mock.patch.object(sw, "oauth_get", side_effect=answers),
+                    self.assertRaises(sw.UsageUnavailable),
+                ):
+                    sw.poll_usage(SW, "at-sw", reading)
 
-        request.assert_not_called()
-        self.assertEqual(self.live_account(), PERSONAL)
-
-    def test_rate_limited_usage_does_not_prevent_using_recent_verified_reserve(self):
-        self.snapshot()
-        with (
-            mock.patch.object(sw.time, "time", return_value=1061),
-            mock.patch.object(
-                sw, "oauth_get", side_effect=sw.UsageUnavailable("HTTP 429", rate_limited=True)
-            ) as request,
-        ):
-            self.assertEqual(self.measure([]), sw.RETRY)
-
-        self.assertEqual(request.call_count, 2)
-        self.assertEqual(self.live_account(), PERSONAL)
-
-    def test_old_current_reading_during_429_can_use_a_fresh_alternative(self):
-        self.snapshot()
-        original = self.oauth_get
-
-        def request(path, token):
-            if token == "at-sw":
-                raise sw.UsageUnavailable("HTTP 429", rate_limited=True)
-
-            return original(path, token)
-
-        with (
-            mock.patch.object(sw.time, "time", return_value=1400),
-            mock.patch.object(sw, "oauth_get", side_effect=request),
-        ):
-            self.assertEqual(self.measure([]), sw.RETRY)
-
-        self.assertEqual(self.live_account(), PERSONAL)
-        self.assertGreater(json.loads(sw.STATE.read_text())["full"]["sw"]["five_hour"], 1400)
-
-    def test_legacy_429_cooldown_does_not_need_to_expire_before_failover(self):
-        self.snapshot()
-        state = json.loads(sw.STATE.read_text())
-        state["usage"]["sw"].update(
-            checkedAt=600,
-            usageRetryAt=1300,
-            usageError="Account usage check failed (HTTP 429); will retry",
-        )
-        self.write_state(json.dumps(state))
-        with (
-            mock.patch.object(sw.time, "time", return_value=1001),
-            mock.patch.object(sw, "oauth_get") as request,
-        ):
-            self.assertEqual(self.measure([]), sw.RETRY)
-
-        request.assert_not_called()
-        self.assertEqual(self.live_account(), PERSONAL)
-
-    def test_alternative_with_an_authentication_error_is_not_used(self):
-        self.snapshot()
-        original = self.oauth_get
-
-        def request(path, token):
-            if token == "at-me":
-                raise sw.UsageUnavailable("HTTP 401")
-
-            return original(path, token)
-
-        with (
-            mock.patch.object(sw.time, "time", return_value=1061),
-            mock.patch.object(sw, "oauth_get", side_effect=request),
-        ):
-            self.assertEqual(self.measure([]), sw.RETRY)
-
-        self.assertEqual(self.live_account(), SW)
-
-    def test_exhausted_alternative_is_not_used(self):
-        self.usage_by_token["at-me"] = windows(14, 100)
-        with mock.patch.object(sw.time, "time", return_value=1000):
-            self.assertEqual(self.measure([]), sw.RETRY)
-
-        self.assertEqual(self.live_account(), SW)
-
-    def test_an_expired_cached_reserve_is_not_used_during_api_cooldown(self):
-        self.usage_by_token["at-me"] = [
-            limit | {"resetsAt": "1970-01-01T00:20:00Z"} for limit in windows(14, 97)
-        ]
-        self.snapshot()
-        original = self.oauth_get
-
-        def request(path, token):
-            if token == "at-me":
-                raise sw.UsageUnavailable("HTTP 429", rate_limited=True)
-
-            return original(path, token)
-
-        with (
-            mock.patch.object(sw.time, "time", return_value=1201),
-            mock.patch.object(sw, "oauth_get", side_effect=request),
-        ):
-            self.assertEqual(self.measure([]), sw.RETRY)
-
-        self.assertEqual(self.live_account(), SW)
-
-    def test_cache_for_another_token_cannot_trigger_a_switch(self):
-        self.snapshot()
-        self.keychain[(sw.SAVED, "personal")]["login"]["claudeAiOauth"]["accessToken"] = "at-new"
-        with (
-            mock.patch.object(sw.time, "time", return_value=1001),
-            mock.patch.object(sw, "oauth_get") as request,
-        ):
-            self.assertEqual(self.measure([]), sw.RETRY)
-
-        request.assert_not_called()
-        self.assertEqual(self.live_account(), SW)
+                self.assertEqual(reading["limits"], LOW)
 
 
 class StatusTest(Home):
@@ -750,8 +322,6 @@ class StatusTest(Home):
             return original(path, token)
 
         before = dict(self.keychain)
-        full = {"sw": {"seven_day": 7200}}
-        self.write_state(json.dumps({"full": full}))
         with mock.patch.object(sw, "oauth_get", side_effect=request) as get:
             output = self.status()
 
@@ -765,7 +335,6 @@ class StatusTest(Home):
         self.assertEqual(self.keychain, before)
         self.assertEqual(self.live_account(), SW)
         state = json.loads(sw.STATE.read_text())
-        self.assertEqual(state["full"], full)
         self.assertNotIn("at-sw-live", json.dumps(state))
         self.assertNotIn("at-me", json.dumps(state))
 
@@ -799,23 +368,23 @@ class StatusTest(Home):
         state = json.loads(sw.STATE.read_text())
         self.assertEqual(state["usage"]["sw"]["checkedAt"], 1000)
 
-    def test_status_and_measure_share_cache_and_retry_delays(self):
-        with mock.patch.object(sw.time, "time", return_value=1000):
-            self.assertIsNone(self.measure(LOW))
-
-        with mock.patch.object(sw, "oauth_get", wraps=self.oauth_get) as get:
+    def test_status_waits_the_poll_interval_between_requests(self):
+        self.status()
+        with mock.patch.object(sw, "oauth_get") as get:
             output = self.status(1001)
 
-        self.assertIn("Weekly: 80% left", output)
-        self.assertEqual([call.args[1] for call in get.call_args_list], ["at-me", "at-me"])
-        with (
-            mock.patch.object(sw, "oauth_get") as get,
-            mock.patch.object(sw.time, "time", return_value=1002),
-        ):
-            self.status(1002)
-            self.assertEqual(self.measure(LOW), sw.RETRY)
-
         get.assert_not_called()
+        self.assertIn("Weekly: 80% left", output)
+
+    def test_status_shows_a_rate_limit_and_when_it_can_retry(self):
+        for now in (1000, 1001, 1300):
+            with mock.patch.object(
+                sw, "oauth_get", side_effect=sw.UsageUnavailable("HTTP 429", rate_limited=True)
+            ):
+                output = self.status(now)
+
+            self.assertIn("HTTP 429", output)
+            self.assertIn("Next attempt after", output)
 
     def test_expired_window_is_unknown_until_a_successful_refresh(self):
         self.usage = [{"kind": "seven_day", "percentUsed": 99, "resetsAt": "1970-01-01T00:20:00Z"}]
@@ -830,11 +399,10 @@ class StatusTest(Home):
         self.assertNotIn("1% left", output)
         self.assertNotIn("100% left", output)
 
-    def test_old_state_keeps_reset_times_without_inventing_percentages(self):
+    def test_old_shared_retry_state_moves_to_the_live_account(self):
         self.write_state(
             json.dumps(
                 {
-                    "full": {"sw": {"seven_day": 7200}},
                     "verifiedLogin": SW,
                     "usageError": "HTTP 429",
                     "usageBackoff": 300,
@@ -845,8 +413,7 @@ class StatusTest(Home):
         with mock.patch.object(sw, "oauth_get", wraps=self.oauth_get) as get:
             output = self.status()
 
-        self.assertIn("Weekly: remaining unknown, resets", output)
-        self.assertIn("(last known)", output)
+        self.assertIn("Weekly: remaining unknown", output)
         self.assertIn("HTTP 429", output)
         self.assertEqual([call.args[1] for call in get.call_args_list], ["at-me", "at-me"])
         state = json.loads(sw.STATE.read_text())
@@ -948,11 +515,11 @@ class AddTest(Home):
 
     def test_empty_registry_starts_with_the_first_added_name(self):
         self.assertEqual(sw.account_names(), [])
-        self.write_state(json.dumps({"full": {"unused": 5000}}))
+        self.write_state(json.dumps({"usage": {"unused": {"checkedAt": 42}}}))
         self.add("first", SW, "sw")
         state = json.loads(sw.STATE.read_text())
         self.assertEqual(state["accounts"], ["first"])
-        self.assertEqual(state["full"], {"unused": 5000})
+        self.assertEqual(state["usage"], {"unused": {"checkedAt": 42}})
 
     def test_resaving_the_same_account_updates_tokens_without_reordering(self):
         self.add("first", SW, "sw")
@@ -1002,29 +569,6 @@ class AddTest(Home):
         self.assertEqual(json.loads(sw.STATE.read_text())["accounts"], ["first"])
         self.assertNotIn((sw.SAVED, "new work"), self.keychain)
 
-    def test_measure_uses_all_accounts_and_returns_in_registry_order(self):
-        third = {"accountUuid": "a-third", "organizationUuid": "o-third"}
-        for name, account in [("work", SW), ("home", PERSONAL), ("extra", third)]:
-            self.add(name, account, name)
-
-        self.usage_by_token = {"at-work": windows(99, 20), "at-home": windows(99, 20)}
-        self.log_in(SW, "work")
-        with mock.patch("sys.stdout", new_callable=io.StringIO):
-            self.assertEqual(self.measure(FULL), sw.RETRY)
-
-        self.assertEqual(self.live_account(), third)
-        # All accounts now have room; prefer the first, even though usage was read live-first.
-        self.usage_by_token = {}
-        state = json.loads(sw.STATE.read_text())
-        state["switchedAt"] = 0
-        state["full"] = {}
-        state["usage"] = {}
-        self.write_state(json.dumps(state))
-        with mock.patch("sys.stdout", new_callable=io.StringIO):
-            self.assertEqual(self.measure(LOW), sw.RETRY)
-
-        self.assertEqual(self.live_account(), SW)
-
     def test_cli_accepts_unicode_names_and_rejects_empty_or_control_names(self):
         with (
             mock.patch.dict(os.environ, {}, clear=True),
@@ -1063,12 +607,12 @@ class RenameTest(Home):
         with mock.patch("sys.stdout", new_callable=io.StringIO):
             sw.cmd_rename(argparse.Namespace(old=old, new=new))
 
-    def test_rename_keeps_priority_usage_and_credentials_without_touching_live_login(self):
+    def test_rename_keeps_place_usage_and_credentials_without_touching_live_login(self):
         self.save("before", PERSONAL, "personal")
         self.save("me", SW, "saved-work")
         self.save("after", {"accountUuid": "other", "organizationUuid": "other"}, "other")
         self.log_in(SW, "live-work")
-        self.write_state(json.dumps({"usage": {"me": {"checkedAt": 42}}, "full": {"me": 5000}}))
+        self.write_state(json.dumps({"usage": {"me": {"checkedAt": 42}}}))
         config = sw.CONFIG.read_bytes()
         live = self.keychain[(sw.LIVE, "me")]
         self.rename(new="Работа Max")
@@ -1076,7 +620,6 @@ class RenameTest(Home):
         state = json.loads(sw.STATE.read_text())
         self.assertEqual(state["accounts"], ["before", "Работа Max", "after"])
         self.assertEqual(state["usage"], {"Работа Max": {"checkedAt": 42}})
-        self.assertEqual(state["full"], {"Работа Max": 5000})
         self.assertEqual(self.keychain[(sw.SAVED, "Работа Max")]["login"], login("saved-work"))
         self.assertNotIn((sw.SAVED, "me"), self.keychain)
         self.assertEqual(self.keychain[(sw.LIVE, "me")], live)
@@ -1099,11 +642,10 @@ class RenameTest(Home):
 
     def test_rename_does_not_inherit_stale_target_state(self):
         self.save("me", SW, "work")
-        self.write_state(json.dumps({"usage": {"sw": {"checkedAt": 42}}, "full": {"sw": 5000}}))
+        self.write_state(json.dumps({"usage": {"sw": {"checkedAt": 42}}}))
         self.rename()
         state = json.loads(sw.STATE.read_text())
         self.assertEqual(state["usage"], {})
-        self.assertEqual(state["full"], {})
 
     def test_rename_refuses_orphan_keychain_target(self):
         self.save("me", SW, "work")

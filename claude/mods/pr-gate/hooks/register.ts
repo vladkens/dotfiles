@@ -1,7 +1,16 @@
-import type { EngineInterface, Register } from "claude-code"
+import type {
+  EngineInterface,
+  HookStream,
+  ProcessSpawnChunk,
+  ProcessSpawnResult,
+  Register,
+} from "claude-code"
 
 // A cheap, loose prefilter: pr-gate.py parses the command and decides.
 const PUSH = /\bpush\b/
+
+// pr-gate.py's line on stderr that a Codex or Claude review starts: from there it runs alone.
+const STARTED = /^pr-gate: ((?:quick|deep) review .*?)…?$/m
 
 const PATH = {
   type: "string",
@@ -17,17 +26,30 @@ const OWNER = {
   required: ["target"],
 }
 
-const TOOLS = [
+// How a review answers: in the background where a person is at the prompt; else (`-p`, the SDK,
+// whose process may end with the turn) once it ended.
+const WHEN = {
+  background:
+    " A review runs in the background: the call answers at once, so keep working and answering" +
+    " the person. Its result comes to this conversation when it ends (at the end of a turn, or" +
+    " as a message) and says what to do next: push, or handle the findings. Changes that passed" +
+    " already answer at once.",
+  waited: " Takes up to 45 minutes; the answer says what to do next (push or handle the findings).",
+}
+
+const tools = (background: boolean) => [
   {
     name: "review",
     description:
       "Review this branch's code changes since its last review with Codex, or Claude when Codex" +
       " can't (neither: they pass unreviewed): a `git push` of the branch is denied until they" +
-      " pass. Takes up to 45 minutes; the answer says what to do next (push or handle the" +
-      " findings). `accept` rejects the open findings" +
-      " without changing code, one reason per finding (`<finding>: <why it is wrong>`). `skip`" +
-      " passes the changes without a review, for a change that needs none (a revert, a version" +
-      " bump, generated code); not to get past findings.",
+      " pass. This is the code review of these changes: start no reviewer agent or other review" +
+      " of them." +
+      (background ? WHEN.background : WHEN.waited) +
+      " `accept` rejects the open findings without changing code, one reason per finding" +
+      " (`<finding>: <why it is wrong>`). `skip` passes the changes without a review, for a" +
+      " change that needs none (a revert, a version bump, generated code); not to get past" +
+      " findings.",
     inputSchema: {
       type: "object",
       properties: {
@@ -69,13 +91,19 @@ const TOOLS = [
   },
 ]
 
-function script($: EngineInterface, args: string[]) {
+type Stream = HookStream<ProcessSpawnChunk, ProcessSpawnResult>
+
+// A review that ended in the background: where it ran, the loop that hears it ("" the main one,
+// else an agent's id), and what pr-gate.py said.
+type Ended = { cwd: string; loop: string; code: number | null; text: string }
+
+const script = ($: EngineInterface, args: string[]) => {
   return ["uv", "run", "--script", `${$.plugin.root}/pr-gate.py`, ...args]
 }
 
 // The hook commands fail open: anything but exit 2 lets the call or the stop go on. Their stdout
 // is the block on exit 2, a note for the person on exit 0.
-async function hook($: EngineInterface, name: string, input: object) {
+const hook = async ($: EngineInterface, name: string, input: object) => {
   const init = { stdin: JSON.stringify(input), timeoutMs: 30_000 }
   const run = await $.process.run(script($, [name]), init)
   if (run.stderr.trim()) $.ui.log(run.stderr.trim(), { to: "debug" })
@@ -85,7 +113,7 @@ async function hook($: EngineInterface, name: string, input: object) {
   return run.exitCode === 2 ? { block: out, note: "" } : { block: "", note: out }
 }
 
-async function where($: EngineInterface, e: Record<string, unknown>) {
+const where = async ($: EngineInterface, e: Record<string, unknown>) => {
   const cwd = await $.session.cwd()
   const path = typeof e.path === "string" ? e.path.trim() : ""
 
@@ -95,13 +123,13 @@ async function where($: EngineInterface, e: Record<string, unknown>) {
   }
 }
 
-function answer(code: number | null, text: string) {
+const answer = (code: number | null, text: string) => {
   const out = text.trim() || `pr-gate exited with ${code}`
 
   return code === 0 ? { result: out } : { deny: out }
 }
 
-async function command($: EngineInterface, e: Record<string, unknown>, args: string[]) {
+const command = async ($: EngineInterface, e: Record<string, unknown>, args: string[]) => {
   try {
     const run = await $.process.run(script($, args), { ...(await where($, e)), timeoutMs: 120_000 })
 
@@ -111,16 +139,115 @@ async function command($: EngineInterface, e: Record<string, unknown>, args: str
   }
 }
 
-async function owner($: EngineInterface, e: Record<string, unknown>, name: string) {
+const owner = async ($: EngineInterface, e: Record<string, unknown>, name: string) => {
   const target = typeof e.target === "string" ? e.target.trim() : String(e.target ?? "")
   if (!target) return { deny: `pr-gate: ${name} needs a target, a PR number or a branch` }
 
   return command($, e, [name, target])
 }
 
+const progress = ($: EngineInterface, piece: ProcessSpawnChunk) => {
+  const line = piece.text.trim().split("\n").at(-1)
+  if (piece.stream === "stderr" && line) $.ui.status(line.replace(/^pr-gate: /, ""))
+}
+
+const started = (review: string, agent: string | undefined) => {
+  const to = agent
+    ? "to you at the end of your turn if it ended by then, else to the main conversation: if" +
+      " you finish first, say in your report that the push waits for this review"
+    : "to this conversation when it ends: at the end of your turn, or as a message of its own"
+
+  return (
+    `pr-gate: the ${review} runs in the background. Keep working and answering the person` +
+    " meanwhile; don't wait for it, and start no other review of these changes. Its result" +
+    ` comes ${to}. A \`git push\` of the branch stays denied until it passes.`
+  )
+}
+
+const said = (x: Ended) => {
+  return `pr-gate: the review in ${x.cwd} has ended.\n${x.text.trim()}`
+}
+
+// A turn of its own once the session is idle. Never awaited: that is after the caller's turn.
+const submit = ($: EngineInterface, xs: Ended[]) => {
+  if (!xs.length) return
+
+  const text = xs.map(said).join("\n\n")
+  const lost = (why: unknown) =>
+    $.ui.log(`pr-gate: a review's result didn't arrive (${why}):\n${text}`)
+  $.prompt.submit({ text }).then(
+    rs => rs.drop !== undefined && lost(rs.drop),
+    err => lost(err),
+  )
+}
+
+// Background reviews in this session: whether they are on, the loops with a turn running ("" the
+// main one, else an agent's id), the ended reviews' results not heard yet, and how many still run.
+type Reviews = { background: boolean; turns: Set<string>; ended: Ended[]; running: number }
+
+const take = (rv: Reviews, pick: (x: Ended) => boolean) => {
+  const rs = rv.ended.filter(pick)
+  rv.ended = rv.ended.filter(x => !pick(x))
+
+  return rs
+}
+
+// What a loop's stop goes on with: its blocks and the results it hasn't heard; none to end.
+const heard = (rv: Reviews, loop: string, blocks: (string | undefined)[]) => {
+  const all = [...blocks, ...take(rv, x => x.loop === loop).map(said)].filter(Boolean)
+
+  return all.length ? all.join("\n\n") : undefined
+}
+
+// The loop that started a review hears its result at its stop while its turn runs; else the main
+// loop does at its stop, or, while it is idle, as a prompt of its own.
+const hand = ($: EngineInterface, rv: Reviews, x: Ended) => {
+  if (x.loop && rv.turns.has(x.loop)) rv.ended.push(x)
+  else if (rv.turns.has("")) rv.ended.push({ ...x, loop: "" })
+  else submit($, [x])
+}
+
+// The rest of a review whose tool call answered when it started.
+const follow = async ($: EngineInterface, rv: Reviews, child: Stream, x: Ended) => {
+  try {
+    for (let piece = await child.next(); !piece.done; piece = await child.next()) {
+      x.text += piece.value.text
+      progress($, piece.value)
+    }
+    x.code = (await child.result).code
+  } catch (err) {
+    x.text += `\npr-gate: the review broke off: ${err}`
+  }
+
+  rv.running -= 1
+  if (!rv.running) $.ui.status(undefined)
+  hand($, rv, x)
+}
+
 export const register: Register = on => {
+  const rv: Reviews = { background: false, turns: new Set(), ended: [], running: 0 }
+
   on("session.start", async ($, e, next) => {
-    for (const tool of TOOLS) await $.tool.register(tool)
+    rv.background = e.isInteractive
+    for (const tool of tools(rv.background)) await $.tool.register(tool)
+
+    return next(e)
+  })
+
+  on("turn.start", ($, e, next) => {
+    rv.turns.add(e.agentId ?? "")
+
+    return next(e)
+  })
+
+  // Results a loop didn't hear at its stop (one ended after it) go on: an agent's to the main
+  // loop, the main loop's as a prompt.
+  on("turn.complete", ($, e, next) => {
+    const loop = e.agentId ?? ""
+    rv.turns.delete(loop)
+    const left = take(rv, x => x.loop === loop)
+    if (loop) for (const x of left) hand($, rv, { ...x, loop: "" })
+    else submit($, left)
 
     return next(e)
   })
@@ -154,38 +281,64 @@ export const register: Register = on => {
   // CI still running never blocks the stop: the person sees a note, and a later stop looks again.
   on("classic.Stop", async ($, e, next) => {
     const below = await next(e)
+    let ci = ""
     try {
       const { block, note } = await hook($, "stop", { session_id: e.session_id })
       if (note) $.ui.log(note)
-      if (block) return { ...below, block: below.block ? `${below.block}\n\n${block}` : block }
+      ci = block
     } catch (err) {
       $.ui.log(`pr-gate: stop hook failed, not blocking: ${err}`, { to: "debug" })
     }
 
-    return below
+    const block = heard(rv, "", [below.block, ci])
+
+    return block ? { ...below, block } : below
   })
 
-  // A review runs longer than the ten minutes `$.process.run` allows: spawn it.
+  on("classic.SubagentStop", async ($, e, next) => {
+    const below = await next(e)
+    const block = heard(rv, e.agent_id, [below.block])
+
+    return block ? { ...below, block } : below
+  })
+
+  // A review runs longer than the ten minutes `$.process.run` allows: spawn it. In the background,
+  // the call answers once Codex or Claude starts on it, and the review runs on.
   on("tool.call", { tool: "mcp__pr-gate__review" }, async ($, e) => {
     const accept = Array.isArray(e.accept) ? e.accept.map(String) : []
     const skip = typeof e.skip === "string" ? [`--skip=${e.skip}`] : []
+    const at = await where($, e)
+    const earlier = take(rv, x => x.cwd === at.cwd)
+    if (earlier.length) {
+      const again = "pr-gate: this call ran no review; call it again for changes made since."
+      const code = earlier.every(x => x.code === 0) ? 0 : 1
+
+      return answer(code, [...earlier.map(said), again].join("\n\n"))
+    }
+
     let text = ""
     try {
       const child = $.process.spawn({
         argv: script($, ["review", ...accept.map(x => `--accept=${x}`), ...skip]),
-        ...(await where($, e)),
+        ...at,
       })
-      for await (const { stream, text: piece } of child) {
-        text += piece
-        const line = piece.trim().split("\n").at(-1)
-        if (stream === "stderr" && line) $.ui.status(line.replace(/^pr-gate: /, ""))
+      for (let piece = await child.next(); !piece.done; piece = await child.next()) {
+        text += piece.value.text
+        progress($, piece.value)
+        const review = rv.background && piece.value.stream === "stderr" && STARTED.exec(text)
+        if (review) {
+          rv.running += 1
+          void follow($, rv, child, { cwd: at.cwd, loop: e.agentId ?? "", code: null, text })
+
+          return { result: started(review[1] ?? "review", e.agentId) }
+        }
       }
 
       return answer((await child.result).code, text)
     } catch (err) {
       return { deny: `pr-gate couldn't run: ${err}\n${text}`.trim() }
     } finally {
-      $.ui.status(undefined)
+      if (!rv.running) $.ui.status(undefined)
     }
   })
 

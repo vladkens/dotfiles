@@ -1,5 +1,6 @@
 .backup/
 .cache/
+.claude/
 .DS_Store
 output/
 __pycache__/

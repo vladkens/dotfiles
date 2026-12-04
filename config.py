@@ -134,7 +134,7 @@ sublime_merge = Module(
 
 containers = Module(
     "containers",
-    brew=["docker", "docker-compose", "docker-buildx", "colima"],
+    brew=["docker", "docker-compose", "docker-buildx"],
     files={"dotfiles/fish/conf.d/containers.fish": "~/.config/fish/conf.d/containers.fish"},
     needs=[cli],
     setup="""
@@ -178,11 +178,13 @@ agent_tools = Module(
 
 claude = Module(
     "claude",
-    cask=["claude-code@latest"],
+    cask=["claude-code"],
     files={
         "claude/settings.json": "~/.claude/settings.json",
         "claude/statusline.sh": "~/.claude/statusline.sh",
         "claude/cwd.sh": "~/.claude/cwd.sh",
+        "claude/rex-resume.sh": "~/.claude/rex-resume.sh",
+        "dotfiles/fish/conf.d/claude-resume.fish": "~/.config/fish/conf.d/claude-resume.fish",
         "claude/keybindings.json": "~/.claude/keybindings.json",
         "agents/agents.md": "~/.claude/CLAUDE.md",
         "agents/skills/*": "~/.claude/skills",

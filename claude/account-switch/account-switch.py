@@ -13,15 +13,11 @@ Usage: claude-switch [COMMAND] (defaults to status)
               profile is logged out without revoking, so close its sessions first
   use NAME    make NAME the login of every Claude session of the profile
   rename OLD NEW
-              rename a saved account without changing its login or priority
+              rename a saved account without changing its login or its place in the list
   status      show remaining weekly and 5-hour limits, reset times and the live account
-  measure     verify a session.measure hint against the live account's usage and switch
 
-Names are arbitrary; accounts are used in the order they were first added. Saving an existing
-name only updates the same account's login; another account needs an unused name. The first
-account is used until its 5-hour or weekly window reaches THRESHOLD percent, then the next one
-with room, and back once the first one's window resets.
-If every account is above THRESHOLD, use the largest remaining reserve weighted by its plan.
+Names are arbitrary and listed in the order they were first added. Saving an existing name only
+updates the same account's login; another account needs an unused name.
 100 Pro units means a full Pro allowance; the weekly conversion is an estimate, not an API quota.
 Running sessions pick a switch up within about 30 s, when Claude Code's Keychain cache expires.
 Only the default profile is handled: with CLAUDE_CONFIG_DIR or CLAUDE_SECURESTORAGE_CONFIG_DIR
@@ -48,15 +44,9 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-# Percent of a window that counts as full: parallel agents can burn the last 10% between two
-# readings, and a switch takes about 30 s to reach every session.
-THRESHOLD = 90
-RESERVE_MARGIN = 1.25  # require 25% more estimated room before switching between reserves
-CACHE_MAX_AGE = 5 * 60  # reuse verified readings during polling cooldowns, never past a reset
-SETTLE = 60  # seconds after a switch when sessions may still report the previous account
+CACHE_MAX_AGE = 5 * 60  # a reading older than this shows no reserve estimate
 LOCK_WAIT = 20  # seconds to wait for all of Claude Code's locks together
-RETRY = 75  # a hint has not been handled; the mod must retry even if its numbers stay the same
-POLL_INTERVAL = 60  # shared by all sessions, including after a failed request
+POLL_INTERVAL = 60  # between usage requests of one account, including after a failed one
 BACKOFF_INITIAL = 300  # seconds after the first HTTP 429
 BACKOFF_FACTOR = 1.5
 BACKOFF_MAX = 30 * 60  # a longer Retry-After still takes precedence
@@ -195,15 +185,10 @@ def write_state(state: dict) -> None:
 
 
 @contextmanager
-def state_lock(wait: bool = True, save: bool = True):
-    """The script's own state, one process at a time; None without `wait` when it is busy."""
+def state_lock(save: bool = True):
+    """The script's own state, one process at a time."""
     with STATE.with_suffix(".lock").open("a") as f:
-        try:
-            fcntl.flock(f, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
-        except BlockingIOError:
-            yield None
-            return
-
+        fcntl.flock(f, fcntl.LOCK_EX)
         state = json.loads(STATE.read_text()) if STATE.exists() else {}
         yield state
 
@@ -271,17 +256,12 @@ def owner(saved: dict[str, dict], account: dict | None) -> str | None:
     )
 
 
-def switch(
-    name: str, expected: tuple[dict, str] | None = None, saved: dict[str, dict] | None = None
-) -> bool:
-    """Switch unless already there or the expected login has changed."""
+def switch(name: str, saved: dict[str, dict] | None = None) -> bool:
+    """Switch unless already there."""
     with login_locks():
         user = keychain_user()
         item = keychain_read(LIVE, user) or {}
         live = config_account()
-        if expected and (not same_account(live, expected[0]) or access_token(item) != expected[1]):
-            return False
-
         saved = saved_accounts() if saved is None else saved
         if name not in saved:
             raise SystemExit(
@@ -347,68 +327,6 @@ def reserve(limits: list[dict]) -> float:
         return 0
 
     return min(remaining[kind] for kind in WINDOWS)
-
-
-def pick(
-    current: str,
-    limits: list[dict],
-    saved: list[str],
-    full: dict,
-    now: float,
-    usage: dict | None = None,
-    weights: dict | None = None,
-) -> str:
-    """Merge verified windows without clearing missing ones; keep old scalar state readable."""
-    blocked = full.get(current, {})
-    if isinstance(blocked, (int, float)):
-        # The old format did not record which window blocked the account.
-        blocked = {"legacy": blocked}
-
-    blocked = {kind: until for kind, until in blocked.items() if until > now}
-    reported = {limit["kind"] for limit in limits}
-    if all(kind in reported for kind in WINDOWS):
-        blocked.pop("legacy", None)
-
-    for limit in limits:
-        kind = limit["kind"]
-        if kind not in WINDOWS:
-            continue
-
-        if limit["percentUsed"] < THRESHOLD:
-            blocked.pop(kind, None)
-            continue
-
-        until = (
-            datetime.fromisoformat(limit["resetsAt"]).timestamp()
-            if limit.get("resetsAt")
-            else now + (5 * 3600 if kind == "five_hour" else 7 * 86400)
-        )
-        if until > now:
-            blocked[kind] = until
-        else:
-            blocked.pop(kind, None)
-
-    if blocked:
-        full[current] = blocked
-    else:
-        full.pop(current, None)
-
-    free = [name for name in saved if full_until(full.get(name, {})) <= now]
-    if free:
-        return free[0]
-
-    scores = {
-        name: reserve((usage or {}).get(name, [])) * (weights or {}).get(name, 1) for name in saved
-    }
-    best = max(scores, key=lambda name: (scores[name], name == current), default=current)
-    if scores.get(best, 0) <= scores.get(current, 0) * RESERVE_MARGIN:
-        return current
-
-    return best
-
-
-def full_until(blocked: dict | float) -> float:
-    return max(blocked.values(), default=0) if isinstance(blocked, dict) else blocked
 
 
 # MARK: Verified usage
@@ -556,11 +474,6 @@ def usage_state(state: dict, name: str, account: dict) -> dict:
             if key in state:
                 reading.setdefault(key, state.pop(key))
 
-    # Earlier versions recorded HTTP 429 only in this message. Preserve the active
-    # cooldown while allowing verified failover without waiting for another request.
-    if reading.get("usageError") == "Account usage check failed (HTTP 429); will retry":
-        reading.setdefault("usageRateLimited", True)
-
     return reading
 
 
@@ -584,35 +497,12 @@ def poll_usage(account: dict, token: str | None, reading: dict) -> list[dict] | 
             delay = max(delay, reading["usageBackoff"])
 
         reading["usageError"] = str(error)
-        reading["usageRateLimited"] = error.rate_limited
         reading["usageRetryAt"] = time.time() + delay
         raise
 
     reading.pop("usageBackoff", None)
     reading.pop("usageError", None)
-    reading.pop("usageRateLimited", None)
     return limits
-
-
-def recent_limits(account: dict, token: str | None, reading: dict, now: float) -> list[dict] | None:
-    verified = reading.get("verifiedLogin", {})
-    if (
-        not token
-        or not same_account(verified, account)
-        or verified.get("tokenHash") != hashlib.sha256(token.encode()).hexdigest()
-        or not 0 <= now - reading.get("checkedAt", -CACHE_MAX_AGE) <= CACHE_MAX_AGE
-        or (reading.get("usageError") and not reading.get("usageRateLimited"))
-    ):
-        return None
-
-    limits = reading.get("limits", [])
-    if any(
-        limit.get("resetsAt") and datetime.fromisoformat(limit["resetsAt"]).timestamp() <= now
-        for limit in limits
-    ):
-        return None
-
-    return limits or None
 
 
 def duration(seconds: float) -> str:
@@ -635,9 +525,7 @@ def reset_text(until: float, now: float) -> str:
     )
 
 
-def print_usage(
-    reading: dict, blocked: dict | float, now: float, error: str = "", weight: float = 1
-) -> None:
+def print_usage(reading: dict, now: float, error: str = "", weight: float = 1) -> None:
     limits = {limit["kind"]: limit for limit in reading.get("limits", [])}
     for kind, label in (("seven_day", "Weekly"), ("five_hour", "5-hour")):
         limit = limits.get(kind)
@@ -654,9 +542,7 @@ def print_usage(
             reset = reset_text(until, now) if until else "reset time unknown"
             print(f"    {label}: {remaining}, {reset}")
         else:
-            until = blocked.get(kind, 0) if isinstance(blocked, dict) else 0
-            reset = f", {reset_text(until, now)} (last known)" if until else ""
-            print(f"    {label}: remaining unknown{reset}")
+            print(f"    {label}: remaining unknown")
 
     if (
         all(kind in limits for kind in WINDOWS)
@@ -754,11 +640,10 @@ def cmd_rename(args: argparse.Namespace) -> None:
             created = True
             keychain_write(SAVED, args.new, payload)
             state["accounts"] = [args.new if name == args.old else name for name in names]
-            for key in ("usage", "full"):
-                if args.old in state.get(key, {}):
-                    state[key][args.new] = state[key].pop(args.old)
-                elif key in state:
-                    state[key].pop(args.new, None)
+            if args.old in state.get("usage", {}):
+                state["usage"][args.new] = state["usage"].pop(args.old)
+            elif "usage" in state:
+                state["usage"].pop(args.new, None)
 
             write_state(state)
             persisted = True
@@ -780,7 +665,6 @@ def cmd_rename(args: argparse.Namespace) -> None:
 def cmd_use(args: argparse.Namespace) -> None:
     with state_lock() as state:
         if switch(args.name, saved=saved_accounts(state)):
-            state["switchedAt"] = time.time()
             print(f"Switched to {args.name}; running sessions follow within about 30 s")
         else:
             print(f"Already on {args.name}")
@@ -831,124 +715,10 @@ def cmd_status(args: argparse.Namespace) -> None:
             print(
                 f"{'*' if name == live else ' '} {name}: {account.get('emailAddress', '')} [{plan}]"
             )
-            print_usage(reading, state.get("full", {}).get(name, {}), time.time(), error, weight)
+            print_usage(reading, time.time(), error, weight)
 
 
-def cmd_measure(args: argparse.Namespace) -> int | None:
-    # Anonymous session figures only wake the check; they never update an account's limits.
-    # Keep accepting the old mod's list while the new hook is being reloaded.
-    json.load(sys.stdin)
-
-    with state_lock(wait=False) as state:
-        now = time.time()
-        if state is None or now - state.get("switchedAt", 0) < SETTLE:
-            return RETRY
-
-        saved = saved_accounts(state)
-        with login_locks():
-            account = config_account()
-            item = keychain_read(LIVE, keychain_user()) or {}
-
-        current = owner(saved, account)
-        if current is None:
-            return
-
-        reading = usage_state(state, current, account)
-        token = access_token(item)
-        fresh = False
-        try:
-            limits = poll_usage(account, token, reading)
-            fresh = limits is not None
-        except UsageUnavailable as error:
-            if not error.rate_limited:
-                print(str(error), file=sys.stderr)
-
-            limits = None
-
-        if limits is None:
-            limits = recent_limits(account, token, reading, time.time())
-            if limits is None:
-                # A usage-API cooldown must not trap a verified, already-low account.
-                # We can try another account with fresh data without assuming any
-                # remaining capacity or resetting the current account's known blocks.
-                verified = reading.get("verifiedLogin", {})
-                if (
-                    not reading.get("usageRateLimited")
-                    or not same_account(verified, account)
-                    or verified.get("tokenHash")
-                    != hashlib.sha256((token or "").encode()).hexdigest()
-                    or full_until(state.get("full", {}).get(current, {})) <= time.time()
-                ):
-                    return RETRY
-
-                limits = []
-
-        # /login and token refresh can run while the network request is in flight.
-        with login_locks():
-            live = config_account()
-            live_token = access_token(keychain_read(LIVE, keychain_user()) or {})
-
-        if not same_account(live, account) or live_token != token:
-            return RETRY
-
-        if fresh:
-            reading.update(limits=limits, checkedAt=time.time())
-
-        now = time.time()
-        full = state.setdefault("full", {})
-        pick(current, limits, [], full, now)
-        usage = {current: limits}
-        weights = {current: subscription(item)[1]}
-        # Fetch inactive accounts only when the current one is low or a preferred one
-        # may have reset. They share status's cache and backoff and never refresh tokens.
-        check_others = full_until(full.get(current, {})) > now or any(
-            name in saved and full_until(full.get(name, {})) <= now
-            for name in list(saved)[: list(saved).index(current)]
-        )
-        if check_others:
-            for name, data in saved.items():
-                if name == current:
-                    continue
-
-                other_account = data["oauthAccount"]
-                other_token = access_token(data["login"])
-                other = usage_state(state, name, other_account)
-                try:
-                    other_limits = poll_usage(other_account, other_token, other)
-                    if other_limits is not None:
-                        other.update(limits=other_limits, checkedAt=time.time())
-                except UsageUnavailable:
-                    pass
-
-                other_limits = recent_limits(other_account, other_token, other, time.time())
-                if other_limits is not None:
-                    usage[name] = other_limits
-                    weights[name] = subscription(data["login"])[1]
-                    pick(name, other_limits, [], full, time.time())
-
-        target = pick(
-            current,
-            limits,
-            [name for name in saved if name in usage],
-            full,
-            time.time(),
-            usage,
-            weights,
-        )
-        if target != current:
-            if switch(target, expected=(account, token), saved=saved):
-                state["switchedAt"] = time.time()
-                print(f"Claude account: {current} → {target}")
-
-            # Check the new login after SETTLE, including when no new response arrives.
-            return RETRY
-
-        # Keep the hook's timer awake while using the last reserve, even if the
-        # session stops producing responses or its rounded percentages stay the same.
-        return RETRY if not fresh or full_until(full.get(current, {})) > time.time() else None
-
-
-def main() -> int | None:
+def main() -> None:
     parser = argparse.ArgumentParser(
         prog="claude-switch",
         description=__doc__,
@@ -961,20 +731,16 @@ def main() -> int | None:
     commands.add_parser("use", help="Switch every session to a saved account.").add_argument(
         "name", type=account_name
     )
-    rename = commands.add_parser("rename", help="Rename a saved account, keeping its priority.")
+    rename = commands.add_parser("rename", help="Rename a saved account, keeping its place.")
     rename.add_argument("old", type=account_name)
     rename.add_argument("new", type=account_name)
     commands.add_parser("status", help="Show remaining limits and reset times for each account.")
-    commands.add_parser("measure", help="Switch on rate limits read from stdin (the mod).")
     args = parser.parse_args(sys.argv[1:] or ["status"])
 
     # Either variable moves Claude Code's login to another Keychain item and config file.
     other = [
         var for var in ("CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR") if var in os.environ
     ]
-    if other and args.command == "measure":
-        return
-
     if other:
         raise SystemExit(f"Only the default profile is switched; {other[0]} is set")
 

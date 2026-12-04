@@ -36,7 +36,10 @@ instead when the quick one says DEEP, the delta touches a risky path or adds `un
 changed since the last deep review passed DEEP_LINES, as often as that happens. Codex reviews;
 when it can't (it fails, times out or gives no verdict: out of quota, say), Claude Code does in
 its place (`claude -p`, read-only); when neither can, the changes pass unreviewed, and the PR
-says so. State is kept per branch in <git common dir>/pr-gate/.
+says so. State is kept per branch in <git common dir>/pr-gate/. One review, accept or skip of a
+branch runs at a time; a call meanwhile answers at once that one runs. The line on stderr that a
+quick or deep review starts tells the mod to answer the agent then and let the review run on in
+the background.
 
 A session owns a branch when it pushed it or claimed it last (last one wins; subagents push for
 their parent session), for OWN_TTL after that; only its owner's Stop checks the branch's CI.
@@ -188,6 +191,10 @@ def size(changes: Counter) -> int:
     return sum(changes.values())
 
 
+class Busy(Exception):
+    """Another review of the branch runs; its start time, in epoch seconds, is the message."""
+
+
 @dataclass
 class Repo:
     top: Path
@@ -239,6 +246,26 @@ class Repo:
     def save(self) -> None:
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
         self.state_file.write_text(json.dumps(self.st, indent=2) + "\n")
+
+    @contextmanager
+    def locked(self):
+        """Holds the branch's review lock, its state read again, while a review, accept or skip
+        runs: one at a time per branch, so none saves over another's state. Raises Busy with the
+        time the running one started when another holds it."""
+        path = self.state_file.with_suffix(".lock")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a+") as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                f.seek(0)
+                raise Busy(f.read().strip())
+
+            f.truncate(0)
+            f.write(f"{int(time.time())}\n")
+            f.flush()
+            self.st = json.loads(self.state_file.read_text()) if self.state_file.exists() else {}
+            yield
 
     def snapshot(self) -> dict:
         return {"commit": self.head, "base": self.base}
@@ -486,17 +513,19 @@ def review(repo: Repo) -> int:
     style = ""
     if not why:
         # After a rebase the last reviewed commit isn't an ancestor: show the delta's files whole.
+        # The diff names the commit reviewed, not HEAD: the agent goes on committing meanwhile.
         last = repo.st.get("last")
         on_top = (
             last
             and repo.exists(last["commit"])
             and subprocess.run(
-                ["git", "merge-base", "--is-ancestor", last["commit"], "HEAD"], cwd=repo.top
+                ["git", "merge-base", "--is-ancestor", last["commit"], repo.head], cwd=repo.top
             ).returncode
             == 0
         )
-        rng = f"{last['commit']} HEAD" if on_top else f"{repo.default}...HEAD"
+        rng = f"{last['commit']} {repo.head}" if on_top else f"{repo.default}...{repo.head}"
         diff = f"git diff {rng} -- {' '.join(files)}"
+        # This line, and the deep review's, is where the mod answers and the review goes on alone.
         print(f"pr-gate: quick review of {size(delta)} changed lines…", file=sys.stderr)
         text, by = ask(repo, QUICK.format(diff=diff, rejected=repo.rejected()), "low")
         if not text:
@@ -518,7 +547,7 @@ def review(repo: Repo) -> int:
                 why.append(f"the quick review asked for it: {reason or 'no reason given'}")
 
     print(f"pr-gate: deep review of the branch ({'; '.join(why)})…", file=sys.stderr)
-    diff = f"git diff {repo.default}...HEAD"
+    diff = f"git diff {repo.default}...{repo.head}"
     prompt = DEEP.format(diff=diff, why="; ".join(why), rejected=repo.rejected())
     text, by = ask(repo, prompt, "high")
     if not text:
@@ -584,6 +613,28 @@ def skip(repo: Repo, reason: str) -> int:
     repo.st["skipped"] = [*repo.st.get("skipped", []), reason.strip()][-20:]
     then = "Push, and say in the PR description that the review was skipped and why."
     return passed(repo, fp, f"review skipped: {reason.strip()}", then)
+
+
+def run(repo: Repo, reasons: list[str] | None = None, why: str | None = None) -> int:
+    """The review command: accept with reasons, skip with why, else review; under the branch's
+    lock, or, while another review of the branch holds it, an answer that it runs."""
+    try:
+        with repo.locked():
+            if reasons:
+                return accept(repo, reasons)
+
+            if why is not None:
+                return skip(repo, why)
+
+            return review(repo)
+    except Busy as e:
+        since = f", for {ago(int(str(e)))}" if str(e).isdigit() else ""
+        print(
+            f"pr-gate: a review of {repo.branch} runs already{since}. Its result comes to the"
+            " conversation that started it when it ends: keep working meanwhile, and start no"
+            " other review of these changes."
+        )
+        return 1
 
 
 # MARK: Shell
@@ -1289,13 +1340,7 @@ def main() -> int:
         print("pr-gate: nothing to gate here (not a github.com/vladkens branch).")
         return 0
 
-    if args.accept:
-        return accept(repo, args.accept)
-
-    if args.skip is not None:
-        return skip(repo, args.skip)
-
-    return review(repo)
+    return run(repo, args.accept, args.skip)
 
 
 if __name__ == "__main__":

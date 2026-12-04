@@ -38,7 +38,7 @@ rex.bind("cmd+shift+[KeyK]", function()
 
   if process and process.pid then
     rex.block.call("com.superlogical.terminal", "reset", {})
-    if process.name == "ssh" or process.name == "colima" then
+    if process.name == "ssh" then
       rex.block.call("com.superlogical.terminal", "write", { data = "\12" })
     else
       rex.exec({ "kill", "-WINCH", tostring(process.pid) })

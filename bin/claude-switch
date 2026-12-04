@@ -1,4 +1,4 @@
 #!/bin/sh
 # Save, switch or show the Claude subscription accounts of the default profile (~/.claude).
 script_dir=$(dirname -- "$(realpath "$0")")
-exec uv run --script "$script_dir/../claude/mods/account-switch/account-switch.py" "$@"
+exec uv run --script "$script_dir/../claude/account-switch/account-switch.py" "$@"
