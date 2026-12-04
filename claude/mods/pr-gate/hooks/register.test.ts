@@ -8,7 +8,8 @@ const PASSED = "pr-gate: passed (quick review found nothing). Push again."
 const PUSHED = "To github.com:vladkens/x.git\n   1111111..2222222  feat -> feat\n"
 const QUICK = "pr-gate: quick review of 3 changed lines…\n"
 const FOUND = "- a.py:1: wrong\n\npr-gate: findings to handle.\n"
-const ENDED = `pr-gate: the review in /repo has ended.\n${(QUICK + FOUND).trim()}`
+const LINE = "pr-gate: the review in /repo has ended."
+const ENDED = `${LINE}\n${(QUICK + FOUND).trim()}`
 
 const ran = (stdout: string, exitCode = 0, stderr = "") => {
   return {
@@ -93,6 +94,18 @@ const reviews = (on: On) => {
 const prompts = (on: On) => {
   const texts: string[] = []
   on("prompt.submit", (_, e) => (texts.push(e.text), { text: e.text }))
+
+  return texts
+}
+
+// Rows only the model reads, by their text; with `deny`, the session refuses them.
+const notes = (on: On, deny?: string) => {
+  const texts: string[] = []
+  on("session.append", (_, e, next) => {
+    if (deny) return { deny }
+    texts.push(e.message.content.map(x => (x.type === "text" ? x.text : "")).join(""))
+    return next(e)
+  })
 
   return texts
 }
@@ -329,11 +342,12 @@ test("tells agents the review runs in the background where a person is at the pr
   expect(described[0]).not.toContain("45 minutes")
 })
 
-test("answers once Codex starts, then hands an idle session the result as a prompt", async ($, on) => {
+test("answers once Codex starts, then hands an idle session a line, the result out of sight", async ($, on) => {
   session(on)
   const start = interactive(on)
   const review = reviews(on)
   const sent = prompts(on)
+  const hidden = notes(on)
   await start($)
 
   const res = await $.tool.call({ tool: "mcp__pr-gate__review" })
@@ -346,8 +360,24 @@ test("answers once Codex starts, then hands an idle session the result as a prom
   await review.end()
   await review.until(() => sent.length > 0)
 
-  expect(sent).toEqual([ENDED])
+  expect(sent).toEqual([LINE])
+  expect(hidden).toEqual([ENDED])
   expect(review.statuses).toEqual(["quick review of 3 changed lines…", undefined])
+})
+
+test("puts the whole result in the prompt when the session refuses the row out of sight", async ($, on) => {
+  session(on)
+  const start = interactive(on)
+  const review = reviews(on)
+  const sent = prompts(on)
+  notes(on, "no notes here")
+  await start($)
+
+  await $.tool.call({ tool: "mcp__pr-gate__review" })
+  await review.end()
+  await review.until(() => sent.length > 0)
+
+  expect(sent).toEqual([ENDED])
 })
 
 test("answers changes that passed already at once, with nothing in the background", async ($, on) => {
@@ -394,6 +424,7 @@ test("hands a review that ended after the stop over as a prompt once the turn en
   const start = interactive(on)
   const review = reviews(on)
   const sent = prompts(on)
+  const hidden = notes(on)
   await start($)
 
   await $.turn.start({ text: "fix it", turnId: "t1" })
@@ -407,7 +438,8 @@ test("hands a review that ended after the stop over as a prompt once the turn en
   await done($, "t1")
   await review.until(() => sent.length > 0)
 
-  expect(sent).toEqual([ENDED])
+  expect(sent).toEqual([LINE])
+  expect(hidden).toEqual([ENDED])
 })
 
 test("answers a result nobody heard at the tool's next call, and not again", async ($, on) => {

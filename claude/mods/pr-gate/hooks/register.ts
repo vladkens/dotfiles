@@ -164,17 +164,31 @@ const started = (review: string, agent: string | undefined) => {
   )
 }
 
-const said = (x: Ended) => {
-  return `pr-gate: the review in ${x.cwd} has ended.\n${x.text.trim()}`
+const ended = (x: Ended) => `pr-gate: the review in ${x.cwd} has ended.`
+
+const said = (x: Ended) => `${ended(x)}\n${x.text.trim()}`
+
+// The results as a row only the model reads: true once the session took it.
+const note = async ($: EngineInterface, text: string) => {
+  try {
+    const content = [{ type: "text" as const, text }]
+    return (await $.session.append({ message: { type: "user", content } })).deny === undefined
+  } catch (err) {
+    $.ui.log(`pr-gate: the review's result can't go out of sight: ${err}`, { to: "debug" })
+    return false
+  }
 }
 
-// A turn of its own once the session is idle. Never awaited: that is after the caller's turn.
-const submit = ($: EngineInterface, xs: Ended[]) => {
+// A turn of its own once the session is idle. The person sees a line a review, the model reads
+// the results beside it; the prompt carries them when the session refused that row. Never
+// awaited: that is after the caller's turn.
+const submit = async ($: EngineInterface, xs: Ended[]) => {
   if (!xs.length) return
 
-  const text = xs.map(said).join("\n\n")
+  const all = xs.map(said).join("\n\n")
+  const text = (await note($, all)) ? xs.map(ended).join("\n") : all
   const lost = (why: unknown) =>
-    $.ui.log(`pr-gate: a review's result didn't arrive (${why}):\n${text}`)
+    $.ui.log(`pr-gate: a review's result didn't arrive (${why}):\n${all}`)
   $.prompt.submit({ text }).then(
     rs => rs.drop !== undefined && lost(rs.drop),
     err => lost(err),
@@ -204,7 +218,7 @@ const heard = (rv: Reviews, loop: string, blocks: (string | undefined)[]) => {
 const hand = ($: EngineInterface, rv: Reviews, x: Ended) => {
   if (x.loop && rv.turns.has(x.loop)) rv.ended.push(x)
   else if (rv.turns.has("")) rv.ended.push({ ...x, loop: "" })
-  else submit($, [x])
+  else void submit($, [x])
 }
 
 // The rest of a review whose tool call answered when it started.
@@ -247,7 +261,7 @@ export const register: Register = on => {
     rv.turns.delete(loop)
     const left = take(rv, x => x.loop === loop)
     if (loop) for (const x of left) hand($, rv, { ...x, loop: "" })
-    else submit($, left)
+    else void submit($, left)
 
     return next(e)
   })
