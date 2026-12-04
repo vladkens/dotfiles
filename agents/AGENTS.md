@@ -39,6 +39,7 @@ The user talks to you in a terminal, usually by voice dictation, and reads your 
 - Give the user a command only for a step only they can do (an interactive login), in fish. Over ssh (m1, m2, mele, win, srv), write for the remote shell.
 - Try unknown software and run heavy jobs on m2, not on this Mac. Low free disk on m1 and m2 is Time Machine snapshots, not a finding.
 - Test on macOS, Linux and Windows in VMs with `trivm` (`trivm help`).
+- On mele, simple tests run on the host as `user`; anything that needs root, new packages or system changes goes into a throwaway Incus instance (`ssh mele incus launch images:ubuntu/26.04 NAME [--vm]`, then `incus exec`, `incus delete -f`).
 - Get secrets with `kc` (`kc run TOKEN -- cmd`), so their values never show up in commands, logs or chat; no `set -x` near them.
 - Browser checks use Helium with a temporary profile.
 - In Rex, run things for the user in a minimized floating pane of your own window (`rex block inspect "$REX_BLOCK"`).
