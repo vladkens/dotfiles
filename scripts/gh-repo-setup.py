@@ -50,6 +50,8 @@ REPOS = {
         "e2e (windows-latest)",
     ],
     "macmon": ["test"],
+    "lodka": ["test"],
+    "trivm": ["test"],
     "cctrail": ["test"],
     "clankr": ["test"],
     "unjar": ["test"],

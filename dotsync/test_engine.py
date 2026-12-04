@@ -19,6 +19,7 @@ from engine import (
     AppleAgent,
     ConfigError,
     Default,
+    HiddenService,
     Hotkey,
     LaunchAgent,
     LaunchDaemon,
@@ -668,6 +669,8 @@ QUICK = Default("-g", "QLPanelAnimationDuration", 0.05)
 CLOCK = Default("com.apple.menuextra.clock", "ShowSeconds", True)
 HOTKEY = Hotkey(61, [65535, 80, 0])
 HOTKEY_ENTRY = {"enabled": True, "value": {"parameters": [65535, 80, 0], "type": "standard"}}
+SERVICE = HiddenService("com.apple.finder - Finder/Open - open")
+SERVICE_ENTRY = {"presentation_modes": {"ContextMenu": False, "ServicesMenu": False}}
 REMAP = LaunchAgent("test.remap", ["/bin/true", {"a": [1, 2]}])
 SNAP = LaunchDaemon("test.snap", ["/usr/bin/tmutil", "localsnapshot"], hourly=True)
 RCD = AppleAgent("com.apple.rcd")
@@ -877,6 +880,29 @@ class DefaultsTest(Clean):
             step_actions(step), ["  ~ hotkey 61: 65535, 80, 0 → disabled 65535, 80, 0"]
         )
 
+    def test_service_is_hidden_without_touching_others(self) -> None:
+        mac = Mac({"pbs": {"NSServicesStatus": {"other": SERVICE_ENTRY}}})
+
+        (step,) = mac.plan(Module("m", defaults=[SERVICE]))
+        self.assertEqual(
+            step_actions(step),
+            ["  ~ service com.apple.finder - Finder/Open - open: unset → hidden"],
+        )
+
+        mac.apply(Module("n", defaults=[SERVICE]))
+        (command,) = mac.commands
+        self.assertEqual(
+            command[:6], ["defaults", "write", "pbs", "NSServicesStatus", "-dict-add", SERVICE.id]
+        )
+        self.assertEqual(plistlib.loads(command[6].encode()), SERVICE_ENTRY)
+
+    def test_hidden_service_stays(self) -> None:
+        mac = Mac({"pbs": {"NSServicesStatus": {SERVICE.id: SERVICE_ENTRY}}})
+
+        (step,) = mac.plan(Module("m", defaults=[SERVICE]))
+
+        self.assertFalse(step.changes)
+
     def test_nothing_to_write(self) -> None:
         mac = Mac({"com.apple.dock": {"tilesize": 56}, "NSGlobalDomain": {"KeyRepeat": 5}})
 
@@ -943,7 +969,7 @@ class DefaultsTest(Clean):
         self.assertIn("log out to apply", output)
 
     def test_bad_settings(self) -> None:
-        with self.assertRaisesRegex(ConfigError, "m: .* is not a Default or Hotkey"):
+        with self.assertRaisesRegex(ConfigError, "m: .* is not a Default, Hotkey or HiddenService"):
             Mac().plan(Module("m", defaults=[("-g", "KeyRepeat", 5)]))
 
         with self.assertRaisesRegex(ConfigError, "m: .* needs a string domain and key"):
@@ -956,6 +982,9 @@ class DefaultsTest(Clean):
         for hotkey in (Hotkey("61", [1]), Hotkey(61, (1, 2)), Hotkey(61, [1.0]), Hotkey(61, [], 1)):
             with self.assertRaisesRegex(ConfigError, "needs an int id, int params and a bool"):
                 Mac().plan(Module("m", defaults=[hotkey]))
+
+        with self.assertRaisesRegex(ConfigError, "needs a string id"):
+            Mac().plan(Module("m", defaults=[HiddenService(61)]))
 
     def test_duplicate_settings(self) -> None:
         base = Module("base", defaults=[SPEED])

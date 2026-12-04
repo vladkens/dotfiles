@@ -4,7 +4,8 @@
 # dependencies = ["tree-sitter>=0.26", "tree-sitter-bash>=0.25.1"]
 # ///
 
-"""Tests for the stdin interface pr-gate.py gives its mod: pre, post and stop."""
+"""Tests for the stdin interface pr-gate.py gives its mod (pre, post and stop) and for how a
+review ends when Codex or Claude can't run it or the agent skips it."""
 
 import importlib.util
 import io
@@ -288,6 +289,67 @@ class PostTest(Repo):
 
     def test_owns_nothing_without_a_session(self):
         self.assertEqual(self.pushed(session_id=None), {})
+
+
+class ReviewTest(Repo):
+    def review(
+        self, text: str | None, err: str = "", claude: tuple[str | None, str] = (None, "no claude")
+    ) -> tuple[int, str]:
+        """A review of the branch where Codex answers text, or None and err when it can't run, and
+        Claude answers `claude` in its place."""
+        with (
+            mock.patch.object(pg, "codex", return_value=(text, err)),
+            mock.patch.object(pg, "claude", return_value=claude),
+        ):
+            return self.call(lambda: pg.review(pg.Repo.open(self.top)), "")
+
+    def skip(self, reason: str) -> tuple[int, str]:
+        return self.call(lambda: pg.skip(pg.Repo.open(self.top), reason), "")
+
+    def push(self) -> int:
+        return self.call(pg.pre, {"command": "git push", "cwd": str(self.top)})[0]
+
+    def test_claude_reviews_when_codex_cant(self):
+        flagged = "codex exited with 1:\nERROR: You've hit your usage limit."
+        code, out = self.review(None, flagged, ("- app.py:1: prints to stdout\nVERDICT: FIX", ""))
+
+        self.assertEqual((code, self.push()), (1, 2))
+        self.assertIn("prints to stdout", out)
+
+    def test_passes_when_claude_finds_nothing(self):
+        code, out = self.review(None, "timed out", ("VERDICT: OK", ""))
+
+        self.assertEqual((code, self.push()), (0, 0))
+        self.assertIn("Claude's quick review found nothing", out)
+
+    def test_passes_unreviewed_when_neither_runs(self):
+        code, out = self.review(None, "usage limit", (None, "claude exited with 1"))
+
+        self.assertEqual((code, self.push()), (0, 0))
+        self.assertIn("usage limit", out)
+        self.assertIn("claude exited with 1", out)
+        self.assertIn("PR description", out)
+
+    def test_takes_no_verdict_for_a_failure(self):
+        code, out = self.review("I looked at it.", "", ("Looks fine.", ""))
+
+        self.assertEqual((code, self.push()), (0, 0))
+        self.assertIn("no verdict", out)
+
+    def test_skips_with_a_reason(self):
+        code, out = self.skip(" a revert ")
+
+        self.assertEqual((code, self.push()), (0, 0))
+        self.assertIn("review skipped: a revert", out)
+        self.assertIn("PR description", out)
+        self.assertEqual(pg.Repo.open(self.top).st["skipped"], ["a revert"])
+
+    def test_wont_skip_without_a_reason_or_past_findings(self):
+        self.assertEqual(self.skip("  ")[0], 1)
+
+        self.review("- app.py:1: prints to stdout\nVERDICT: FIX")
+
+        self.assertEqual((self.skip("fine")[0], self.push()), (1, 2))
 
 
 class PushesTest(unittest.TestCase):

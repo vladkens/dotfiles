@@ -3,7 +3,7 @@
   "env": {
     "FORCE_HYPERLINK": "1",
     "DISABLE_AUTOUPDATER": "1",
-    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "320000",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "400000",
     "CARGO_TERM_QUIET": "true",
     "MAKEFLAGS": "s",
     "PYTEST_ADDOPTS": "-q --no-header --tb=short",
@@ -44,6 +44,29 @@
     "defaultMode": "auto"
   },
   "model": "opus",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/sh -c 'rex __internal session-start --agent claude --feature-session-naming=false 2>/dev/null || true'",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "CwdChanged": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/cwd.sh"
+          }
+        ]
+      }
+    ]
+  },
   "statusLine": {
     "type": "command",
     "command": "~/.claude/statusline.sh",
@@ -75,27 +98,5 @@
       "Driving the person's disposable UTM VMs through their VM tool (/Users/user/Code/vm/vm prepare, start, stop, exec, ssh, ssh-config, reset, status), and copying files into or out of those VMs with scp/rsync/ssh, is explicitly allowed: the person gave agents full use of these VMs, including breaking and resetting them."
     ]
   },
-  "hooks": {
-    "SessionStart": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "/bin/sh -c 'rex __internal session-start --agent claude --feature-session-naming=false 2>/dev/null || true'",
-            "timeout": 5
-          }
-        ]
-      }
-    ],
-    "CwdChanged": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "~/.claude/cwd.sh"
-          }
-        ]
-      }
-    ]
-  }
+  "skipWorkflowUsageWarning": true
 }

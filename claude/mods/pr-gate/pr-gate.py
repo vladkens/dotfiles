@@ -7,6 +7,7 @@
 
   review                    review what changed since the last review, as much as it needs
   review --accept REASON …  reject the open findings, one reason per finding
+  review --skip REASON      pass the changes without a review, for that reason
   claim PR|BRANCH           this Claude Code session watches that PR's CI from now on
   release PR|BRANCH         nobody watches it any more
   status [--all]            what this session owns, or (--all) every owner in this repo
@@ -29,11 +30,13 @@ What counts is the branch's own code changes against the default branch: the cha
 code files, without docs, lockfiles, tests, assets and whitespace. They are compared as a set of
 lines, so a rebase that keeps them doesn't count as a change. Nothing changed since the last
 review: no review. A lot of new code in the branch: a pass with the code-style skill of its
-language first (STYLES; none for other languages), once. Otherwise a quick Codex review of the
-delta (low effort) answers OK, FIX or DEEP. A deep review of the whole branch (high effort) runs
+language first (STYLES; none for other languages), once. Otherwise a quick review of the delta
+(low effort) answers OK, FIX or DEEP. A deep review of the whole branch (high effort) runs
 instead when the quick one says DEEP, the delta touches a risky path or adds `unsafe`, or the code
-changed since the last deep review passed DEEP_LINES; at most DEEP_MAX per branch. A review that
-can't run blocks, for the person to look at. State is kept per branch in <git common dir>/pr-gate/.
+changed since the last deep review passed DEEP_LINES, as often as that happens. Codex reviews;
+when it can't (it fails, times out or gives no verdict: out of quota, say), Claude Code does in
+its place (`claude -p`, read-only); when neither can, the changes pass unreviewed, and the PR
+says so. State is kept per branch in <git common dir>/pr-gate/.
 
 A session owns a branch when it pushed it or claimed it last (last one wins; subagents push for
 their parent session), for OWN_TTL after that; only its owner's Stop checks the branch's CI.
@@ -134,8 +137,7 @@ RISKY = (
 STYLES = {".rs": "code-style-rust", ".py": "code-style-python"}
 STYLE_LINES = 300  # added code lines in the branch, mostly new rather than rewritten
 DEEP_LINES = 400  # code lines changed since the last deep review
-DEEP_MAX = 2
-TIMEOUT = {"low": 5 * 60, "high": 9 * 60}  # below the 10 minutes an agent's command can run
+TIMEOUT = {"low": 5 * 60, "high": 20 * 60}  # the mod spawns the review: no 10-minute cap
 OWNERS = Path(os.environ.get("PR_GATE_OWNERS") or Path.home() / ".cache/pr-gate/owners.json")
 OWN_TTL = 12 * 3600  # a session stops watching a branch this long after its last push or claim
 
@@ -337,6 +339,60 @@ def codex(repo: Repo, prompt: str, effort: str) -> tuple[str | None, str]:
         return Path(out.name).read_text().strip(), ""
 
 
+def claude(repo: Repo, prompt: str, effort: str) -> tuple[str | None, str]:
+    """Claude Code's review in Codex's place: its answer, or None and why it couldn't run. It may
+    read the repository and run git, nothing else."""
+    cmd = [
+        "claude",
+        "-p",
+        "--no-session-persistence",
+        "--permission-mode",
+        "dontAsk",
+        "--allowedTools",
+        "Read Grep Glob Bash(git diff:*) Bash(git log:*) Bash(git show:*)",
+        "--effort",
+        effort,
+        "--output-format",
+        "text",
+        prompt,
+    ]
+    try:
+        rs = subprocess.run(
+            cmd,
+            cwd=repo.top,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=TIMEOUT[effort],
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, str(e)
+
+    if rs.returncode:
+        tail = "\n".join((rs.stderr or rs.stdout).strip().splitlines()[-5:])
+        return None, f"claude exited with {rs.returncode}:\n{tail}"
+
+    return rs.stdout.strip(), ""
+
+
+def ask(repo: Repo, prompt: str, effort: str) -> tuple[str | None, str]:
+    """The review with a verdict and who gave it: Codex's, else Claude's; or None and why neither
+    could give one."""
+    text, err = codex(repo, prompt, effort)
+    if text and verdict(text):
+        return text, "Codex"
+
+    why = f"Codex: {err or f'no verdict in its review:\n{text}'}"
+    print(
+        f"pr-gate: Codex couldn't review ({why.splitlines()[0]}); Claude reviews.", file=sys.stderr
+    )
+    text, err = claude(repo, prompt, effort)
+    if text and verdict(text):
+        return text, "Claude"
+
+    return None, f"{why}\nClaude: {err or f'no verdict in its review:\n{text}'}"
+
+
 def verdict(text: str) -> tuple[str, str] | None:
     found = re.findall(r"^\W*VERDICT:\s*(OK|FIX|DEEP)\b\W*(.*)$", text, re.MULTILINE)
     return found[-1] if found else None
@@ -349,12 +405,12 @@ def findings(text: str) -> int:
 # MARK: Outcomes
 
 
-def passed(repo: Repo, fp: str, why: str) -> int:
+def passed(repo: Repo, fp: str, why: str, then: str = "Push again.") -> int:
     repo.st["passed"] = [*repo.st.get("passed", []), fp][-50:]
     repo.st["last"] = repo.snapshot()
     repo.st.pop("open", None)
     repo.save()
-    print(f"pr-gate: passed ({why}). Push again.")
+    print(f"pr-gate: passed ({why}). {then}")
     return 0
 
 
@@ -382,13 +438,11 @@ def open_findings(repo: Repo, style: str = "") -> int:
     return 1
 
 
-def broken(why: str) -> int:
-    print(
-        f"pr-gate: the review couldn't run: {why}\nThe push stays blocked. Tell the person;"
-        " don't work around it.",
-        file=sys.stderr,
-    )
-    return 1
+def broken(repo: Repo, fp: str, why: str) -> int:
+    """A review neither Codex nor Claude could give: the changes pass unreviewed, not blocked."""
+    print(f"pr-gate: neither Codex nor Claude could review the changes:\n{why}")
+    then = "Push, and say in the PR description that these changes weren't reviewed."
+    return passed(repo, fp, "not reviewed: neither Codex nor Claude could run", then)
 
 
 def review(repo: Repo) -> int:
@@ -444,10 +498,11 @@ def review(repo: Repo) -> int:
         rng = f"{last['commit']} HEAD" if on_top else f"{repo.default}...HEAD"
         diff = f"git diff {rng} -- {' '.join(files)}"
         print(f"pr-gate: quick review of {size(delta)} changed lines…", file=sys.stderr)
-        text, err = codex(repo, QUICK.format(diff=diff, rejected=repo.rejected()), "low")
-        found = text and verdict(text)
-        if not found:
-            return broken(err or f"no verdict in the quick review:\n{text}")
+        text, by = ask(repo, QUICK.format(diff=diff, rejected=repo.rejected()), "low")
+        if not text:
+            return broken(repo, fp, by)
+
+        found = verdict(text)
 
         complex_ = re.search(r"^\W*COMPLEX:", text, re.MULTILINE)
         style = repo.styles(delta) if complex_ and not repo.st.get("style") else ""
@@ -456,31 +511,24 @@ def review(repo: Repo) -> int:
             case ("OK", _) if style:
                 return fix(repo, fp, text, style)
             case ("OK", _):
-                return passed(repo, fp, "quick review found nothing")
+                return passed(repo, fp, f"{by}'s quick review found nothing")
             case ("FIX", _):
                 return fix(repo, fp, text, style)
             case ("DEEP", reason):
                 why.append(f"the quick review asked for it: {reason or 'no reason given'}")
 
-    if repo.st.get("deep", 0) >= DEEP_MAX:
-        print(
-            f"pr-gate: a deep review is due ({'; '.join(why)}), but this branch had {DEEP_MAX}"
-            " already. Tell the person instead of starting another."
-        )
-        return passed(repo, fp, "deep review limit reached")
-
     print(f"pr-gate: deep review of the branch ({'; '.join(why)})…", file=sys.stderr)
     diff = f"git diff {repo.default}...HEAD"
     prompt = DEEP.format(diff=diff, why="; ".join(why), rejected=repo.rejected())
-    text, err = codex(repo, prompt, "high")
-    found = text and verdict(text)
-    if not found:
-        return broken(err or f"no verdict in the deep review:\n{text}")
+    text, by = ask(repo, prompt, "high")
+    if not text:
+        return broken(repo, fp, by)
 
+    found = verdict(text)
     repo.st["deep"] = repo.st.get("deep", 0) + 1
     repo.st["deep_at"] = repo.snapshot()
     if found[0] == "OK":
-        return passed(repo, fp, "deep review found nothing")
+        return passed(repo, fp, f"{by}'s deep review found nothing")
 
     return fix(repo, fp, text, style)
 
@@ -511,6 +559,31 @@ def accept(repo: Repo, reasons: list[str]) -> int:
 
     repo.st["rejected"] = [*repo.st.get("rejected", []), *reasons][-20:]
     return passed(repo, fp, "findings rejected")
+
+
+def skip(repo: Repo, reason: str) -> int:
+    """Passes the changes without a review: the agent's call, for changes that don't need one; not
+    for open findings, which `accept` rejects one by one."""
+    fp = fingerprint(repo.changes())
+    if fp in repo.st.get("passed", []):
+        print("pr-gate: these changes have passed already. Push again.")
+        return 0
+
+    if not reason.strip():
+        print("pr-gate: `skip` needs a reason: why these changes need no review.", file=sys.stderr)
+        return 1
+
+    if repo.st.get("open", {}).get("fp") == fp:
+        print(
+            "pr-gate: findings are open for these changes, and `skip` doesn't pass them: fix the"
+            " real ones and call the review tool again, or reject each with `accept`.",
+            file=sys.stderr,
+        )
+        return 1
+
+    repo.st["skipped"] = [*repo.st.get("skipped", []), reason.strip()][-20:]
+    then = "Push, and say in the PR description that the review was skipped and why."
+    return passed(repo, fp, f"review skipped: {reason.strip()}", then)
 
 
 # MARK: Shell
@@ -696,7 +769,8 @@ def pre() -> int:
             if at == (branch, repo.head):
                 print(
                     f"pr-gate: this push needs a review first. Call the pr-gate review tool with"
-                    f" path {repo.top}, do what it says, then push again."
+                    f" path {repo.top} (with `skip` and the reason when the changes need none), do"
+                    " what it says, then push again."
                 )
             else:
                 print(
@@ -1168,14 +1242,17 @@ def status(every: bool) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__.splitlines()[0],
-        epilog="Thresholds: style over {}, deep over {} lines, at most {} deep reviews; owners"
-        " watch for {} h.".format(STYLE_LINES, DEEP_LINES, DEEP_MAX, OWN_TTL // 3600),
+        epilog="Thresholds: style over {}, deep over {} lines; owners watch for {} h.".format(
+            STYLE_LINES, DEEP_LINES, OWN_TTL // 3600
+        ),
     )
     cmds = parser.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
     cmd = cmds.add_parser("review", help="review what changed since the last review")
-    cmd.add_argument(
+    how = cmd.add_mutually_exclusive_group()
+    how.add_argument(
         "--accept", metavar="REASON", action="append", help="reject one open finding with a reason"
     )
+    how.add_argument("--skip", metavar="REASON", help="pass the changes without a review")
     cmd = cmds.add_parser("claim", help="this session watches that PR's CI from now on")
     cmd.add_argument("target", metavar="PR|BRANCH")
     cmd = cmds.add_parser("release", help="nobody watches that PR's CI any more")
@@ -1214,6 +1291,9 @@ def main() -> int:
 
     if args.accept:
         return accept(repo, args.accept)
+
+    if args.skip is not None:
+        return skip(repo, args.skip)
 
     return review(repo)
 

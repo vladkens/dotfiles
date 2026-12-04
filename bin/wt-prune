@@ -1,0 +1,320 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.13"
+# dependencies = []
+# ///
+
+# Deletes local branches whose GitHub PR is merged, with their worktrees: in the current repo, or,
+# outside a repo, in every repo below the current directory. It shows the plan and asks before
+# deleting. A branch with commits the PR lacks or a worktree with uncommitted changes is kept.
+
+import json
+import os
+import re
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from _lib import output, run
+
+PROTECTED_BRANCHES = {"main", "master", "develop"}
+SKIP_DIRS = {"node_modules", "target"}
+WORKERS = 8
+
+LINKS = sys.stdout.isatty()
+COLOR = LINKS and "NO_COLOR" not in os.environ
+
+
+# MARK: Output
+
+
+def paint(text: str, code: str) -> str:
+    return f"\033[{code}m{text}\033[0m" if COLOR and text else text
+
+
+def link(text: str, url: str) -> str:
+    # OSC 8 hyperlink: the terminal shows the text and opens the url
+    return f"\033]8;;{url}\033\\{text}\033]8;;\033\\" if LINKS else text
+
+
+def status(text: str) -> None:
+    if sys.stderr.isatty():
+        sys.stderr.write(f"\r\033[K{text}")
+        sys.stderr.flush()
+
+
+def count(n: int, word: str) -> str:
+    return f"{n} {word}" if n == 1 else f"{n} {word}es" if word.endswith("ch") else f"{n} {word}s"
+
+
+def first_line(text: str) -> str:
+    line = next(iter(text.strip().splitlines()), "")
+    return re.sub(r"^(fatal|error): ", "", line)
+
+
+def short_path(path: Path, repo: Path) -> str:
+    if path.is_relative_to(repo):
+        return str(path.relative_to(repo))
+    if path.is_relative_to(Path.home()):
+        return f"~/{path.relative_to(Path.home())}"
+    return str(path)
+
+
+# MARK: Plan
+
+
+@dataclass
+class Worktree:
+    path: Path
+    branch: str | None = None
+    locked: str | None = None
+    prunable: bool = False
+
+
+@dataclass
+class Drop:
+    branch: str
+    pr: dict
+    path: Path | None
+
+
+@dataclass
+class Keep:
+    branch: str
+    pr: dict
+    reason: str
+
+
+@dataclass
+class Plan:
+    repo: Path
+    label: str
+    rows: list[Drop | Keep] = field(default_factory=list)
+    error: str | None = None
+
+    @property
+    def drops(self) -> list[Drop]:
+        return [x for x in self.rows if isinstance(x, Drop)]
+
+
+def list_worktrees(cwd: Path) -> list[Worktree]:
+    # The main worktree comes first
+    trees = []
+    for x in output(["git", "worktree", "list", "--porcelain", "-z"], cwd=cwd).split("\0"):
+        if x.startswith("worktree "):
+            trees.append(Worktree(Path(x.removeprefix("worktree "))))
+        elif x.startswith("branch refs/heads/"):
+            trees[-1].branch = x.removeprefix("branch refs/heads/")
+        elif x == "locked" or x.startswith("locked "):
+            trees[-1].locked = x.removeprefix("locked").strip()
+        elif x == "prunable" or x.startswith("prunable "):
+            trees[-1].prunable = True
+    return trees
+
+
+def find_repos(root: Path) -> list[Path]:
+    repos = []
+    for top, dirs, _ in os.walk(root):
+        if ".git" in dirs:
+            repos.append(Path(top))
+            dirs.clear()
+            continue
+
+        dirs[:] = sorted(x for x in dirs if not x.startswith(".") and x not in SKIP_DIRS)
+    return repos
+
+
+def contains(repo: Path, head: str, tip: str) -> bool:
+    # The PR head may be newer than the local branch, e.g. after "Update branch" on GitHub
+    if head == tip:
+        return True
+
+    rs = run(["git", "merge-base", "--is-ancestor", tip, head], cwd=repo, capture=True, check=False)
+    return rs.returncode == 0
+
+
+def plan_repo(repo: Path, label: str, keep: set[str]) -> Plan:
+    plan = Plan(repo, label)
+    trees = list_worktrees(repo)
+    keep = PROTECTED_BRANCHES | keep | {trees[0].branch}
+    by_branch = {x.branch: x for x in trees if x.branch}
+
+    refs = ["git", "for-each-ref", "--format=%(refname:lstrip=2) %(objectname)", "refs/heads"]
+    tips = dict(x.split(" ") for x in output(refs, cwd=repo).splitlines())
+    tips = {k: v for k, v in tips.items() if k not in keep}
+    if not tips:
+        return plan
+
+    fields = "number,url,headRefName,headRefOid"
+    cmd = ["gh", "pr", "list", "--state", "merged", "--limit", "1000", "--json", fields]
+    rs = run(cmd, cwd=repo, capture=True, check=False)
+    if rs.returncode != 0:
+        plan.error = first_line(rs.stderr) or "gh pr list failed"
+        return plan
+
+    prs: dict[str, list[dict]] = {}
+    for pr in json.loads(rs.stdout):
+        prs.setdefault(pr["headRefName"], []).append(pr)
+
+    for branch, tip in tips.items():
+        if branch not in prs:
+            continue
+
+        pr = next((x for x in prs[branch] if contains(repo, x["headRefOid"], tip)), None)
+        if pr is None:
+            plan.rows.append(Keep(branch, prs[branch][0], "has commits not in the PR"))
+            continue
+
+        tree = by_branch.get(branch)
+        if tree and tree.locked is not None:
+            reason = re.sub(r" \(pid (\d+) .*\)$", r" (pid \1)", tree.locked) or "no reason"
+            plan.rows.append(Keep(branch, pr, f"worktree locked: {reason}"))
+            continue
+
+        if tree is None or tree.prunable:
+            plan.rows.append(Drop(branch, pr, None))
+            continue
+
+        rs = run(["git", "status", "--porcelain"], cwd=tree.path, capture=True, check=False)
+        if rs.returncode != 0 or rs.stdout.strip():
+            plan.rows.append(Keep(branch, pr, first_line(rs.stderr) or "uncommitted changes"))
+            continue
+
+        plan.rows.append(Drop(branch, pr, tree.path))
+
+    return plan
+
+
+def scan(jobs: list[tuple[Path, str, set[str]]]) -> list[Plan]:
+    def task(repo: Path, label: str, keep: set[str]) -> Plan:
+        try:
+            return plan_repo(repo, label, keep)
+        except SystemExit as e:
+            return Plan(repo, label, error=str(e))
+
+    plans = []
+    with ThreadPoolExecutor(WORKERS) as pool:
+        futures = [pool.submit(task, *x) for x in jobs]
+        for done, _ in enumerate(as_completed(futures), 1):
+            status(f"Scanning {done}/{len(jobs)} {'repos' if len(jobs) > 1 else 'repo'}")
+        plans = [x.result() for x in futures]
+
+    status("")
+    return plans
+
+
+def show(plans: list[Plan]) -> None:
+    rows = [x for p in plans for x in p.rows]
+    bw = max((len(x.branch) for x in rows), default=0)
+    pw = max((len(f"#{x.pr['number']}") for x in rows), default=0)
+
+    for p in plans:
+        if p.error:
+            print(f"{paint(p.label, '1')}  {paint(f'skipped: {p.error}', '2')}")
+            continue
+        if not p.rows:
+            continue
+
+        print(paint(p.label, "1"))
+        for x in p.rows:
+            num = f"#{x.pr['number']}"
+            pr = link(paint(num, "36"), x.pr["url"]) + " " * (pw - len(num))
+            if isinstance(x, Keep):
+                branch, reason = paint(x.branch.ljust(bw), "2"), paint(x.reason, "33")
+                print(f"  {paint('=', '33')} {branch}  {pr}  {reason}")
+                continue
+
+            where = link(short_path(x.path, p.repo), x.path.as_uri()) if x.path else ""
+            print(f"  {paint('-', '31')} {x.branch.ljust(bw)}  {pr}  {paint(where, '2')}".rstrip())
+
+
+# MARK: Execute
+
+
+def execute(plans: list[Plan]) -> None:
+    started = time.monotonic()
+    jobs = [(p, x) for p in plans for x in p.drops if x.path]
+    failed: dict[tuple[str, str], str] = {}
+
+    def remove(p: Plan, x: Drop) -> str | None:
+        # No --force: git refuses a worktree that changed since the plan
+        cmd = ["git", "worktree", "remove", str(x.path)]
+        rs = run(cmd, cwd=p.repo, capture=True, check=False)
+        if rs.returncode == 0:
+            return None
+        if "modified or untracked" in rs.stderr:
+            return "worktree changed after the plan"
+        return first_line(rs.stderr) or "git worktree remove failed"
+
+    def drop_branches(p: Plan) -> None:
+        run(["git", "worktree", "prune"], cwd=p.repo, capture=True, check=False)
+        for x in p.drops:
+            if (p.label, x.branch) in failed:
+                continue
+
+            rs = run(["git", "branch", "-D", "--", x.branch], cwd=p.repo, capture=True, check=False)
+            if rs.returncode != 0:
+                failed[(p.label, x.branch)] = first_line(rs.stderr) or "git branch -D failed"
+
+    with ThreadPoolExecutor(WORKERS) as pool:
+        futures = {pool.submit(remove, *x): x for x in jobs}
+        for done, fut in enumerate(as_completed(futures), 1):
+            status(f"Removing worktrees {done}/{len(jobs)}")
+            if err := fut.result():
+                p, x = futures[fut]
+                failed[(p.label, x.branch)] = err
+
+        status("Deleting branches")
+        list(pool.map(drop_branches, plans))
+
+    status("")
+    for (label, branch), err in sorted(failed.items()):
+        print(f"{paint(label, '1')}  {paint('=', '33')} {branch}  {paint(err, '33')}")
+
+    branches = sum(len(p.drops) for p in plans) - len(failed)
+    trees = len(jobs) - sum(1 for p, x in jobs if (p.label, x.branch) in failed)
+    took = time.monotonic() - started
+    print(f"Deleted {count(branches, 'branch')} and {count(trees, 'worktree')} in {took:.1f}s.")
+
+
+def main() -> None:
+    cwd = Path.cwd()
+    rs = run(["git", "rev-parse", "--is-inside-work-tree"], cwd=cwd, capture=True, check=False)
+    if rs.returncode == 0:
+        repo = list_worktrees(cwd)[0].path
+        current = output(["git", "branch", "--show-current"], cwd=cwd)
+        jobs = [(repo, repo.name, {current})]
+    else:
+        jobs = [(x, str(x.relative_to(cwd)), set()) for x in find_repos(cwd)]
+
+    plans = scan(jobs)
+    show(plans)
+
+    drops = [x for p in plans for x in p.drops]
+    if not drops:
+        print("Nothing to delete.")
+        return
+
+    trees = sum(1 for x in drops if x.path)
+    repos = sum(1 for p in plans if p.drops)
+    what = f"{count(len(drops), 'branch')} and {count(trees, 'worktree')} in {count(repos, 'repo')}"
+    try:
+        answer = input(f"\nDelete {what}? [y/N] ")
+    except EOFError:
+        answer = ""
+
+    if answer.strip().lower() not in {"y", "yes"}:
+        print("Nothing deleted.")
+        return
+
+    execute(plans)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print()
+        sys.exit(130)

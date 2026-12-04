@@ -6,6 +6,7 @@ from pathlib import Path
 from dotsync.engine import (
     AppleAgent,
     Default,
+    HiddenService,
     Hotkey,
     LaunchAgent,
     LaunchDaemon,
@@ -56,13 +57,6 @@ scripts = Module(
 fonts = Module(
     "fonts",
     cask=["font-jetbrains-mono"],
-)
-
-ghostty = Module(
-    "ghostty",
-    cask=["ghostty"],
-    files={"dotfiles/ghostty": "~/.config/ghostty"},
-    needs=[cli, fonts],
 )
 
 rex = Module(
@@ -252,6 +246,13 @@ MACOS_DEFAULTS = [
     Default("com.apple.WindowManager", "EnableTiledWindowMargins", False),  # Desktop & Dock: no tiled window margins
     Hotkey(60, [32, 49, 262144]),  # Shortcuts: Ctrl+Space previous input source
     Hotkey(61, [65535, 80, 0]),  # Shortcuts: F19 next input source
+    # Services menu: hide unused items
+    HiddenService("com.apple.services.addToiTunesAsSpokenTrack - Add to Music as a Spoken Track - runWorkflowAsService"),
+    HiddenService("com.apple.finder - Finder/Open - open"),
+    HiddenService("com.apple.finder - Finder/Reveal - reveal"),
+    HiddenService("com.apple.finder - Finder/Show Info - showInfo"),
+    HiddenService("com.apple.Terminal - Open man Page in Terminal - openManPage"),
+    HiddenService("com.apple.Terminal - Search man Page Index in Terminal - searchManPages"),
 ]
 # fmt: on
 
@@ -317,7 +318,6 @@ air = Profile(
         vim,
         tmux,
         scripts,
-        ghostty,
         rex,
         zed,
         develop,
@@ -337,7 +337,6 @@ pro = Profile(
         vim,
         tmux,
         scripts,
-        ghostty,
         rex,
         zed,
         develop,

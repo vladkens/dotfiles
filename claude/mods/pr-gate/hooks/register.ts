@@ -21,14 +21,18 @@ const TOOLS = [
   {
     name: "review",
     description:
-      "Review this branch's code changes since its last review with Codex: a `git push` of the" +
-      " branch is denied until they pass. Takes up to 15 minutes; the answer says what to do" +
-      " next (push, handle the findings, or tell the person). `accept` rejects the open findings" +
-      " without changing code, one reason per finding (`<finding>: <why it is wrong>`).",
+      "Review this branch's code changes since its last review with Codex, or Claude when Codex" +
+      " can't (neither: they pass unreviewed): a `git push` of the branch is denied until they" +
+      " pass. Takes up to 45 minutes; the answer says what to do next (push or handle the" +
+      " findings). `accept` rejects the open findings" +
+      " without changing code, one reason per finding (`<finding>: <why it is wrong>`). `skip`" +
+      " passes the changes without a review, for a change that needs none (a revert, a version" +
+      " bump, generated code); not to get past findings.",
     inputSchema: {
       type: "object",
       properties: {
         accept: { type: "array", items: { type: "string" }, description: "One reason per finding" },
+        skip: { type: "string", description: "Why these changes need no review" },
         path: PATH,
       },
     },
@@ -164,10 +168,11 @@ export const register: Register = on => {
   // A review runs longer than the ten minutes `$.process.run` allows: spawn it.
   on("tool.call", { tool: "mcp__pr-gate__review" }, async ($, e) => {
     const accept = Array.isArray(e.accept) ? e.accept.map(String) : []
+    const skip = typeof e.skip === "string" ? [`--skip=${e.skip}`] : []
     let text = ""
     try {
       const child = $.process.spawn({
-        argv: script($, ["review", ...accept.map(x => `--accept=${x}`)]),
+        argv: script($, ["review", ...accept.map(x => `--accept=${x}`), ...skip]),
         ...(await where($, e)),
       })
       for await (const { stream, text: piece } of child) {

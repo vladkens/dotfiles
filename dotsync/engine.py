@@ -17,7 +17,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from textwrap import dedent
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, Union
 
 REPO = Path(__file__).resolve().parent.parent
 RUN_STAMP = time.strftime("%Y%m%d-%H%M%S")
@@ -69,6 +69,26 @@ class Hotkey(NamedTuple):
 
     def __str__(self) -> str:
         return f"hotkey {self.id}"
+
+
+class HiddenService(NamedTuple):
+    # As macOS names it: "<bundle id> - <menu item> - <message>".
+    id: str
+    domain = "pbs"
+    key = "NSServicesStatus"
+    logout = False
+    activate = False
+
+    @property
+    def value(self) -> dict[str, Any]:
+        return {"presentation_modes": {"ContextMenu": False, "ServicesMenu": False}}
+
+    def __str__(self) -> str:
+        return f"service {self.id}"
+
+
+# A setting in `defaults`; all but Default own one entry of a dictionary, named by `id`.
+Setting = Union[Default, Hotkey, HiddenService]
 
 
 @dataclass
@@ -127,7 +147,7 @@ class Module:
     cargo: list[str] = field(default_factory=list)
     files: dict[str, str] = field(default_factory=dict)
     needs: list[Module] = field(default_factory=list)
-    defaults: list[Default | Hotkey] = field(default_factory=list)
+    defaults: list[Setting] = field(default_factory=list)
     launchd: list[LaunchAgent | AppleAgent] = field(default_factory=list)
     # Shell script run after the packages, links, defaults and launchd jobs of all modules, right
     # before this module's cargo installs; it reruns whenever the module changes or the script
@@ -158,7 +178,7 @@ class Step:
     links: list[tuple[Path, Path, str]]
     setup_reason: str | None
     # Each differing setting with the value it has now, None when it is unset.
-    defaults: list[tuple[Default | Hotkey, Any]] = field(default_factory=list)
+    defaults: list[tuple[Setting, Any]] = field(default_factory=list)
     jobs: list[tuple[LaunchAgent | AppleAgent, str]] = field(default_factory=list)
 
     @property
@@ -467,8 +487,14 @@ def setting_place(module: Module, setting: Any) -> str:
 
         return str(setting)
 
+    if isinstance(setting, HiddenService):
+        if not isinstance(setting.id, str):
+            raise ConfigError(f"{module.name}: {setting!r} needs a string id")
+
+        return str(setting)
+
     if not isinstance(setting, Default):
-        raise ConfigError(f"{module.name}: {setting!r} is not a Default or Hotkey")
+        raise ConfigError(f"{module.name}: {setting!r} is not a Default, Hotkey or HiddenService")
 
     if not (isinstance(setting.domain, str) and isinstance(setting.key, str)):
         raise ConfigError(f"{module.name}: {setting!r} needs a string domain and key")
@@ -563,9 +589,9 @@ def same(current: Any, wanted: Any, numbers: bool = False) -> bool:
     return type(current) is type(wanted) and current == wanted
 
 
-def current_value(setting: Default | Hotkey, values: dict[str, Any]) -> Any:
+def current_value(setting: Setting, values: dict[str, Any]) -> Any:
     current = values.get(setting.key)
-    if isinstance(setting, Hotkey):
+    if not isinstance(setting, Default):
         current = current.get(str(setting.id)) if isinstance(current, dict) else None
 
     return current
@@ -584,11 +610,14 @@ def hotkey_text(entry: Any) -> str:
     return f"disabled {params}" if params else "disabled"
 
 
-def change_text(setting: Default | Hotkey, current: Any) -> str:
+def change_text(setting: Setting, current: Any) -> str:
     if isinstance(setting, Hotkey):
         return f"{setting}: {hotkey_text(current)} → {hotkey_text(setting.value)}"
 
     was = "unset" if current is None else current
+    if isinstance(setting, HiddenService):
+        return f"{setting}: {was} → hidden"
+
     return f"{setting.domain} {setting.key}: {was} → {setting.value}"
 
 
@@ -610,15 +639,15 @@ def typed(value: Any) -> list[str]:
     return ["-string", value]
 
 
-def write_command(setting: Default | Hotkey) -> list[str]:
+def write_command(setting: Setting) -> list[str]:
     command = ["defaults", "write", setting.domain, setting.key]
-    if isinstance(setting, Hotkey):
+    if not isinstance(setting, Default):
         return command + ["-dict-add", str(setting.id), plistlib.dumps(setting.value).decode()]
 
     return command + typed(setting.value)
 
 
-def settle(written: list[Default | Hotkey]) -> None:
+def settle(written: list[Setting]) -> None:
     logout = [f"{s.domain} {s.key}" for s in written if s.logout]
     if logout:
         print(paint(f"log out to apply: {', '.join(logout)}", "33"))
@@ -631,7 +660,7 @@ def settle(written: list[Default | Hotkey]) -> None:
         execute([ACTIVATE_SETTINGS, "-u"])
 
 
-def write_defaults(settings: list[Default | Hotkey]) -> None:
+def write_defaults(settings: list[Setting]) -> None:
     heading("defaults")
     written = []
     try:

@@ -16,9 +16,12 @@ Examples (prefix commands with `uv run --script rd-cli.py`):
 
 Requests use the reddit.com session of a logged-in browser, read with `unjar`
 (the default browser unless -b/-p choose another). macOS may ask to allow
-Keychain access. The cookies stay in memory only. Without a session, or with
---rss, `sub` and `search` fall back to RSS: one request of at most 100 entries,
-no scores or comment counts, and about one request per minute.
+Keychain access. The cookies stay in memory only.
+
+Reddit's network security refuses the JSON post listings (subreddits, search,
+the home feed) since November 2026, and RSS is gone, so `sub`, `search` and
+`feed` read the web pages a browser loads: about 25 posts a request, and
+search results without dates or text.
 
 Read-only by construction: only GET requests, and only to an allowlist of
 public subreddit listings, posts with comments, search, subreddit about and
@@ -30,35 +33,32 @@ users' data are outside the allowlist and refused before any request.
 
 import argparse
 import html
+import json
 import re
 import shutil
 import subprocess
 import sys
 import time
-import xml.etree.ElementTree as ET
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urljoin, urlsplit
 
 from curl_cffi import requests
 from curl_cffi.requests.exceptions import RequestException
 
 BASE = "https://www.reddit.com"
 MAX_WAIT = 60  # seconds the CLI sleeps for a rate limit before giving up
-ATOM = {"a": "http://www.w3.org/2005/Atom"}
 SUB = r"[A-Za-z0-9_]{2,21}"
-USER_AGENT = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
-    " (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
-)
 
 # Every request path must fully match one of these; anything else is refused.
 ALLOWED = [
     re.compile(pattern)
     for pattern in (
-        rf"/r/{SUB}/(hot|new|top|rising)/?\.(json|rss)",
-        r"/(best|hot|new|top|rising)\.json",  # the account's home feed
-        rf"(/r/{SUB})?/search\.(json|rss)",
+        rf"/r/{SUB}/(hot|new|top|rising)/",
+        r"/svc/shreddit/community-more-posts/(hot|new|top|rising)/",  # a subreddit's next posts
+        r"/",  # the account's home feed
+        r"/svc/shreddit/feeds/interest-home-feed",  # its next posts
+        rf"(/r/{SUB})?/search/",
         r"/comments/[a-z0-9]+\.json",
         rf"/r/{SUB}/about(/rules)?\.json",
         rf"/r/{SUB}/s/[A-Za-z0-9]+",  # share link, read only for its redirect target
@@ -93,16 +93,10 @@ def session_cookies(browser: str | None, profile: str | None) -> dict[str, str]:
 
 
 class Reddit:
-    def __init__(self, browser: str | None, profile: str | None, rss: bool):
-        cookies = {} if rss else session_cookies(browser, profile)
+    def __init__(self, browser: str | None, profile: str | None):
+        cookies = session_cookies(browser, profile)
         self.mode = "session" if cookies else "anonymous"
-        # Reddit blocks anonymous requests with an impersonated Chrome TLS fingerprint, but
-        # serves RSS to curl's own fingerprint with a browser user agent.
-        self.client = (
-            requests.Session(impersonate="chrome")
-            if cookies
-            else requests.Session(headers={"User-Agent": USER_AGENT})
-        )
+        self.client = requests.Session(impersonate="chrome")
         self.not_before = 0.0
         for name, value in cookies.items():
             self.client.cookies.set(name, value, domain=".reddit.com")
@@ -136,6 +130,8 @@ class Reddit:
             if rs.status_code == 200 or (redirect and 300 <= rs.status_code < 400):
                 return rs
             if rs.status_code == 403 and b"blocked by network security" in rs.content:
+                if self.mode == "session":
+                    raise RuntimeError(f"Reddit's network security refused {path}")
                 raise RuntimeError(
                     "Reddit blocks anonymous requests from this network; "
                     "log in to reddit.com in the default browser"
@@ -175,25 +171,108 @@ class Reddit:
 
         return list(items.values())[:limit], False
 
-    def rss(self, path: str, **params: Any) -> list[dict]:
-        root = ET.fromstring(self.request(f"{path}.rss", **params).content)
-        entries = []
-        for entry in root.findall("a:entry", ATOM):
-            category = entry.find("a:category", ATOM)
-            link = entry.find("a:link", ATOM)
-            entries.append(
-                {
-                    "title": entry.findtext("a:title", "", ATOM),
-                    "author": entry.findtext("a:author/a:name", "", ATOM).removeprefix("/u/"),
-                    "link": link.get("href", "") if link is not None else "",
-                    "date": entry.findtext("a:published", "", ATOM)
-                    or entry.findtext("a:updated", "", ATOM),
-                    "sub": category.get("label", "") if category is not None else "",
-                    "content": entry.findtext("a:content", "", ATOM),
-                }
-            )
+    def page(self, path: str, **params: Any) -> str:
+        return self.request(path, **params).content.decode("utf-8", "replace")
 
-        return entries
+    def feed(self, path: str, limit: int, **params: Any) -> tuple[list[dict], bool]:
+        """The posts of a feed page and of the pages it loads on scrolling, up to `limit`."""
+        posts: dict[str, dict] = {}
+        while len(posts) < limit:
+            page = self.page(path, **params)
+            before = len(posts)
+            posts.update((post["name"], post) for post in feed_posts(page))
+            more = re.findall(MORE, page)
+            if not more or len(posts) == before:
+                return list(posts.values())[:limit], True
+
+            link = urlsplit(html.unescape(more[-1]))
+            path, params = link.path, dict(parse_qsl(link.query))
+
+        return list(posts.values())[:limit], False
+
+
+# MARK: Pages
+
+# Where a feed page loads its next posts.
+MORE = r'src="(/svc/shreddit/(?:community-more-posts/\w+/|feeds/interest-home-feed)[^"]*)"'
+
+
+def attrs(tag: str) -> dict[str, str]:
+    return {key: html.unescape(value) for key, value in re.findall(r'([\w-]+)="([^"]*)"', tag)}
+
+
+def plain(fragment: str) -> str:
+    """The text of an HTML fragment, a line per paragraph."""
+    text = re.sub(r"</(p|h\d|li|pre|blockquote)>|<br\s*/?>", "\n", fragment)
+    text = re.sub(r"[ \t]+", " ", html.unescape(re.sub(r"<[^>]+>", "", text)))
+    return re.sub(r"\s*\n\s*", "\n", text).strip()
+
+
+def feed_posts(page: str) -> list[dict]:
+    """The `<shreddit-post>` cards of a feed page, with the JSON API's field names."""
+    posts = []
+    for card in re.findall(r"<shreddit-post\s.*?</shreddit-post>", page, re.DOTALL):
+        x = attrs(card[: card.index(">")])
+        if "created-timestamp" not in x:
+            continue
+
+        flair = re.search(r"<shreddit-post-flair\b.*?</shreddit-post-flair>", card, re.DOTALL)
+        body = re.search(r'-post-rtjson-content"[^>]*>(.*?)</div>', card, re.DOTALL)
+        posts.append(
+            {
+                "name": x["id"],
+                "title": x.get("post-title", ""),
+                "subreddit": x.get("subreddit-name", ""),
+                "author": x.get("author", ""),
+                "created_utc": datetime.fromisoformat(x["created-timestamp"]).timestamp(),
+                "score": x.get("score", "?"),
+                "num_comments": x.get("comment-count", "?"),
+                "link_flair_text": plain(flair.group(0)) if flair else "",
+                "permalink": x["permalink"],
+                "is_self": x.get("domain", "").startswith("self."),
+                "url": urljoin(BASE, x.get("content-href", "")),
+                "selftext": plain(body.group(1)) if body else "",
+            }
+        )
+
+    return posts
+
+
+def search_posts(page: str) -> list[dict]:
+    """The results of a search page, which has no dates or post text."""
+    posts: dict[str, dict] = {}
+    post = None
+    # Each result is a run of trackers that name its post, with the links and counts between them.
+    for chunk in page.split("<search-telemetry-tracker")[1:]:
+        context = re.match(r'[^>]*data-faceplate-tracking-context="([^"]*)"', chunk)
+        x = json.loads(html.unescape(context.group(1))) if context else {}
+        if "post" in x and x["post"]["id"] not in posts:
+            post = posts[x["post"]["id"]] = {
+                "name": x["post"]["id"],
+                "title": x["post"].get("title", ""),
+                "subreddit": x.get("subreddit", {}).get("name", ""),
+                "author": x.get("profile", {}).get("name", "[deleted]"),
+                "created_utc": None,
+                "score": "?",
+                "num_comments": "?",
+                "permalink": f"/comments/{x['post']['id'][3:]}/",
+                "is_self": True,
+            }
+
+        if post is None:
+            continue
+
+        link = re.search(rf'href="(/r/\w+/comments/{post["name"][3:]}/[^"]*)"', chunk)
+        if link:
+            post["permalink"] = link.group(1)
+
+        counts = re.search(
+            r'search-counter-row".*?number="(\d+)".*?number="(\d+)"', chunk, re.DOTALL
+        )
+        if counts:
+            post["score"], post["num_comments"] = counts.groups()
+
+    return list(posts.values())
 
 
 # MARK: Formatting
@@ -221,7 +300,7 @@ def format_post(post: dict, text_size: int | None) -> str:
     meta = [
         f"r/{post['subreddit']}",
         f"u/{post['author']}",
-        date(post["created_utc"]),
+        *([date(post["created_utc"])] if post["created_utc"] else []),
         f"score {post['score']}",
         f"{post['num_comments']} comments",
     ]
@@ -271,39 +350,17 @@ def format_comment(comment: dict, op: str, depth: int, limit: int, shown: list[i
     return lines
 
 
-def print_posts(header: str, items: list[dict], limit: int, ended: bool) -> None:
-    stamps = [item["data"]["created_utc"] for item in items]
+def print_posts(header: str, posts: list[dict], end: str) -> None:
+    stamps = [post["created_utc"] for post in posts if post["created_utc"]]
     span = f", created {date(min(stamps))} to {date(max(stamps))}" if stamps else ""
-    end = "the listing ended" if ended else f"stopped at --limit {limit}"
     print(f"# {header}\n")
-    print(f"Coverage: {len(items)} posts{span}; {end}.")
-    for item in items:
-        print("\n" + format_post(item["data"], 500))
+    print(f"Coverage: {len(posts)} posts{span}; {end}.")
+    for post in posts:
+        print("\n" + format_post(post, 500))
 
 
-def print_rss(header: str, entries: list[dict]) -> None:
-    stamps = sorted(entry["date"][:16].replace("T", " ") + "Z" for entry in entries)
-    span = f", published {stamps[0]} to {stamps[-1]}" if stamps else ""
-    print(f"# {header}\n")
-    print(
-        f"Coverage: {len(entries)} posts{span} via RSS (one request, at most 100 entries; "
-        "no scores or comment counts; Reddit allows about one RSS request per minute)."
-    )
-    for entry in entries:
-        text = re.sub(r"</(p|h\d|li|pre|blockquote)>|<br\s*/?>", "\n", entry["content"])
-        text = re.sub(r"[ \t]+", " ", html.unescape(re.sub(r"<[^>]+>", "", text)))
-        text = re.sub(r"\s*\n\s*", "\n", text).replace("[link] [comments]", "")
-        text = re.sub(r"submitted by /u/\S+", "", text).strip()
-        lines = [
-            f"## {entry['title']}",
-            "",
-            f"{entry['sub']} · u/{entry['author']} · {entry['date'][:16].replace('T', ' ')}Z",
-            entry["link"],
-        ]
-        if text:
-            lines.extend(["", blockquote(truncate(text, 500))])
-
-        print("\n" + clean("\n".join(lines)))
+def listing_end(limit: int, ended: bool) -> str:
+    return "the listing ended" if ended else f"stopped at --limit {limit}"
 
 
 # MARK: Commands
@@ -363,39 +420,27 @@ def cmd_auth(reddit: Reddit, args: argparse.Namespace) -> None:
 def cmd_sub(reddit: Reddit, args: argparse.Namespace) -> None:
     params = {"t": args.time} if args.sort == "top" else {}
     header = f"r/{args.name} — {args.sort}" + (f" ({args.time})" if params else "")
-    if reddit.mode != "session":
-        entries = reddit.rss(f"/r/{args.name}/{args.sort}/", limit=min(args.limit, 100), **params)
-        print_rss(header, entries)
-        return
-
-    items, ended = reddit.listing(f"/r/{args.name}/{args.sort}", args.limit, **params)
-    print_posts(header, items, args.limit, ended)
+    posts, ended = reddit.feed(f"/r/{args.name}/{args.sort}/", args.limit, **params)
+    print_posts(header, posts, listing_end(args.limit, ended))
 
 
 def cmd_feed(reddit: Reddit, args: argparse.Namespace) -> None:
     if reddit.mode != "session":
         raise RuntimeError("`feed` needs a Reddit session; log in to reddit.com in the browser")
 
-    params = {"t": args.time} if args.sort == "top" else {}
-    header = f"Home feed — {args.sort}" + (f" ({args.time})" if params else "")
-    items, ended = reddit.listing(f"/{args.sort}", args.limit, **params)
-    print_posts(header, items, args.limit, ended)
+    # Reddit's home feed has no sorts any more: /new/, /top/ and the others redirect to /.
+    posts, ended = reddit.feed("/", args.limit)
+    print_posts("Home feed", posts, listing_end(args.limit, ended))
 
 
 def cmd_search(reddit: Reddit, args: argparse.Namespace) -> None:
-    path = f"/r/{args.sub}/search" if args.sub else "/search"
-    params = {"q": args.query, "sort": args.sort, "t": args.time, "type": "link"}
-    if args.sub:
-        params["restrict_sr"] = 1
-
+    path = f"/r/{args.sub}/search/" if args.sub else "/search/"
+    params = {"q": args.query, "type": "posts", "sort": args.sort, "t": args.time}
+    posts = search_posts(reddit.page(path, **params))[: args.limit]
     scope = f"r/{args.sub}" if args.sub else "all of Reddit"
     header = f"Search {args.query!r} in {scope} — {args.sort} ({args.time})"
-    if reddit.mode != "session":
-        print_rss(header, reddit.rss(path, limit=min(args.limit, 100), **params))
-        return
-
-    items, ended = reddit.listing(path, args.limit, **params)
-    print_posts(header, items, args.limit, ended)
+    end = "the first page of results only, without dates or text (`post` shows them)"
+    print_posts(header, posts, end)
 
 
 def cmd_post(reddit: Reddit, args: argparse.Namespace) -> None:
@@ -465,9 +510,6 @@ def main() -> None:
     )
     parser.add_argument("-b", "--browser", help="Browser for unjar (default: the default browser).")
     parser.add_argument("-p", "--profile", help="Browser profile for unjar (see `unjar list`).")
-    parser.add_argument(
-        "--rss", action="store_true", help="Skip the browser session; read listings from RSS."
-    )
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("auth", help="Show whether a logged-in session works, and as whom.")
     commands.add_parser("subs", help="List the account's subscribed subreddits.")
@@ -480,8 +522,6 @@ def main() -> None:
     sub.add_argument("--limit", type=int, default=25, help="Maximum posts (default: 25).")
 
     feed = commands.add_parser("feed", help="List posts from the account's home feed.")
-    feed.add_argument("--sort", choices=["best", "hot", "new", "top", "rising"], default="new")
-    feed.add_argument("--time", choices=times, default="week", help="Window for --sort top.")
     feed.add_argument("--limit", type=int, default=25, help="Maximum posts (default: 25).")
 
     post = commands.add_parser("post", help="Read a post with its comment tree.")
@@ -509,7 +549,7 @@ def main() -> None:
     if args.command == "search" and not args.query.strip():
         parser.error("search query must not be empty")
 
-    reddit = Reddit(args.browser, args.profile, args.rss)
+    reddit = Reddit(args.browser, args.profile)
     globals()[f"cmd_{args.command}"](reddit, args)
 
 
@@ -523,7 +563,6 @@ if __name__ == "__main__":
         ValueError,
         KeyError,
         OSError,
-        ET.ParseError,
         subprocess.TimeoutExpired,
         RequestException,
     ) as error:

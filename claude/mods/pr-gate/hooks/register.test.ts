@@ -216,6 +216,22 @@ test("runs a review as a spawned child, its progress on the status line", async 
   expect(statuses).toEqual(["quick review of 3 changed lines…", undefined])
 })
 
+test("hands a skip and its reason to the script", async ($, on) => {
+  session(on)
+  const spawns: (readonly string[])[] = []
+  on("ui.status", () => ({ value: undefined }))
+  on("process.spawn", async function* (_, e) {
+    spawns.push(e.argv)
+    yield { stream: "stdout" as const, text: "pr-gate: passed (review skipped: a revert).\n" }
+    return { value: { code: 0, signal: null } }
+  })
+
+  const res = await $.tool.call({ tool: "mcp__pr-gate__review", skip: "a revert" })
+
+  expect(spawns[0]?.slice(4)).toEqual(["review", "--skip=a revert"])
+  expect(res.result).toContain("review skipped")
+})
+
 test("answers a passed review as the tool's result", async ($, on) => {
   session(on)
   on("ui.status", () => ({ value: undefined }))
