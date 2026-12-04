@@ -47,7 +47,7 @@ tmux = Module(
 
 scripts = Module(
     "scripts",
-    brew=["uv", "gh", "oxipng", "pngquant"],
+    brew=["uv", "gh", "oxipng", "pngquant", "vladkens/tap/kc"],
     files={"bin/*": "~/.local/bin"},
     needs=[cli],
 )

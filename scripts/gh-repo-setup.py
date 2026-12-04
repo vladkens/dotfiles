@@ -52,6 +52,7 @@ REPOS = {
     "macmon": ["test"],
     "lodka": ["test"],
     "trivm": ["test"],
+    "kc": ["test"],
     "cctrail": ["test"],
     "clankr": ["test"],
     "unjar": ["test"],
