@@ -4,10 +4,13 @@
 # dependencies = []
 # ///
 
-# Deletes local branches whose GitHub PR is merged, with their worktrees: in the current repo, or,
+# Fetches every remote, fast-forwards local branches that are only behind their remote namesake and
+# deletes local branches whose GitHub PR is merged, with their worktrees: in the current repo, or,
 # outside a repo, in every repo below the current directory. It shows the plan and asks before
 # deleting. A branch with commits the PR lacks or a worktree with uncommitted changes is kept.
-# A worktree locked by a process that no longer runs is unlocked and removed.
+# A worktree locked by a process that no longer runs is unlocked and removed; a worktree locked by
+# a running one is not pulled. A remote to someone's fork of origin is deleted unless a local branch
+# tracks it or an open PR comes from that fork. A repo without remotes is skipped.
 
 import json
 import os
@@ -28,6 +31,9 @@ WORKERS = 8
 LINKS = sys.stdout.isatty()
 COLOR = LINKS and "NO_COLOR" not in os.environ
 WIDTH = shutil.get_terminal_size().columns if LINKS else sys.maxsize
+# Parallel fetches must fail instead of asking for credentials
+FETCH_ENV = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+GITHUB_URL = re.compile(r"github\.com[:/]([^/]+/[^/]+?)(?:\.git)?/?$")
 
 
 # MARK: Output
@@ -96,10 +102,20 @@ class Keep:
 
 
 @dataclass
+class Remote:
+    name: str
+    repo: str
+
+
+@dataclass
 class Plan:
     repo: Path
     label: str
     rows: list[Drop | Keep] = field(default_factory=list)
+    remotes: list[Remote] = field(default_factory=list)
+    fetched: bool = False
+    pulled: list[str] = field(default_factory=list)
+    stuck: list[str] = field(default_factory=list)
     error: str | None = None
 
     @property
@@ -154,9 +170,92 @@ def contains(repo: Path, head: str, tip: str) -> bool:
     return rs.returncode == 0
 
 
+def pull(plan: Plan, trees: list[Worktree]) -> None:
+    by_branch = {x.branch: x for x in trees if x.branch}
+    fmt = "%(refname:lstrip=2)%09%(upstream)%09%(upstream:remoteref)%09%(upstream:track,nobracket)"
+    cmd = ["git", "for-each-ref", f"--format={fmt}", "refs/heads"]
+    # Not output(): its strip() eats the tab before an empty last field
+    refs = run(cmd, cwd=plan.repo, capture=True)
+    for line in refs.stdout.splitlines():
+        branch, upstream, remote_ref, track = line.split("\t")
+        # A feature branch made from origin/main tracks it: moving it to main is not a pull
+        if remote_ref != f"refs/heads/{branch}" or not track.startswith("behind "):
+            continue
+
+        tree = by_branch.get(branch)
+        if tree and tree.locked is not None and not stale(tree.locked):
+            plan.stuck.append(f"{branch} (worktree locked)")
+            continue
+
+        if tree and not tree.prunable:
+            cmd = ["git", "merge", "--ff-only", "--quiet", upstream]
+            rs = run(cmd, cwd=tree.path, capture=True, check=False)
+        else:
+            cmd = ["git", "fetch", "--quiet", ".", f"{upstream}:refs/heads/{branch}"]
+            rs = run(cmd, cwd=plan.repo, capture=True, check=False)
+
+        if rs.returncode == 0:
+            plan.pulled.append(branch)
+        elif "local changes" in rs.stderr or "untracked working tree files" in rs.stderr:
+            plan.stuck.append(f"{branch} (local changes)")
+        else:
+            plan.stuck.append(f"{branch} ({first_line(rs.stderr) or 'git failed'})")
+
+
+def github_repo(repo: Path, remote: str) -> str | None:
+    m = GITHUB_URL.search(output(["git", "remote", "get-url", remote], cwd=repo, check=False))
+    return m[1] if m else None
+
+
+def forks(repo: Path, remotes: list[str]) -> list[Remote]:
+    # A contributor's fork added to push into their PR
+    origin = github_repo(repo, "origin")
+    if origin is None:
+        return []
+
+    rows = []
+    for name in remotes:
+        full = github_repo(repo, name) if name != "origin" else None
+        if full is None:
+            continue
+
+        cmd = ["gh", "api", f"repos/{full}", "--jq", ".parent.full_name"]
+        rs = run(cmd, capture=True, check=False)
+        if rs.returncode == 0 and rs.stdout.strip().lower() == origin.lower():
+            rows.append(Remote(name, full))
+    if not rows:
+        return []
+
+    cmd = ["gh", "pr", "list", "-R", origin, "--state", "open", "--limit", "1000"]
+    rs = run([*cmd, "--json", "headRepositoryOwner"], capture=True, check=False)
+    if rs.returncode != 0:
+        return []
+
+    prs = json.loads(rs.stdout)
+    owners = {(x["headRepositoryOwner"] or {}).get("login", "").lower() for x in prs}
+    refs = ["git", "for-each-ref", "--format=%(upstream:remotename)", "refs/heads"]
+    tracked = set(output(refs, cwd=repo).split())
+    return [x for x in rows if x.name not in tracked and x.repo.split("/")[0].lower() not in owners]
+
+
 def plan_repo(repo: Path, label: str, keep: set[str]) -> Plan:
     plan = Plan(repo, label)
+    remotes = output(["git", "remote"], cwd=repo).split()
+    if not remotes:
+        return plan
+
+    plan.remotes = forks(repo, remotes)
+    stray = {x.name for x in plan.remotes}
+    kept = [x for x in remotes if x not in stray]
+    cmd = ["git", "fetch", "--multiple", "--prune", "--quiet", *kept]
+    rs = run(cmd, cwd=repo, env=FETCH_ENV, input="", capture=True, check=False)
+    if rs.returncode != 0:
+        plan.error = f"git fetch: {first_line(rs.stderr) or 'failed'}"
+        return plan
+
+    plan.fetched = True
     trees = list_worktrees(repo)
+    pull(plan, trees)
     keep = PROTECTED_BRANCHES | keep | {trees[0].branch}
     by_branch = {x.branch: x for x in trees if x.branch}
 
@@ -227,20 +326,24 @@ def scan(jobs: list[tuple[Path, str, set[str]]]) -> list[Plan]:
 
 def show(plans: list[Plan]) -> None:
     rows = [x for p in plans for x in p.rows]
+    names = [x.branch for x in rows] + [x.name for p in plans for x in p.remotes]
     pw = max((len(f"#{x.pr['number']}") for x in rows), default=0)
     # Leave ~30 columns for the path or reason, shrinking long branch names first
-    bw = min(max((len(x.branch) for x in rows), default=0), max(WIDTH - pw - 38, 12))
+    bw = min(max(map(len, names), default=0), max(WIDTH - pw - 38, 12))
     rest = WIDTH - bw - pw - 8
 
     for p in plans:
         if p.error:
             error = fit(f"skipped: {p.error}", WIDTH - len(p.label) - 2)
             print(f"{paint(p.label, '1')}  {paint(error, '2')}")
-            continue
-        if not p.rows:
-            continue
+        elif p.rows or p.remotes:
+            print(paint(p.label, "1"))
 
-        print(paint(p.label, "1"))
+        for x in p.remotes:
+            name = fit(x.name, bw).ljust(bw)
+            where = link(fit(f"remote {x.repo}", rest), f"https://github.com/{x.repo}")
+            print(f"  {paint('-', '31')} {name}  {' ' * pw}  {paint(where, '2')}")
+
         for x in p.rows:
             num = f"#{x.pr['number']}"
             pr = link(paint(num, "36"), x.pr["url"]) + " " * (pw - len(num))
@@ -252,6 +355,18 @@ def show(plans: list[Plan]) -> None:
 
             where = link(fit(short_path(x.path, p.repo), rest), x.path.as_uri()) if x.path else ""
             print(f"  {paint('-', '31')} {branch}  {pr}  {paint(where, '2')}".rstrip())
+
+    one = len(plans) == 1
+    fetched = sum(1 for p in plans if p.fetched)
+    pulled = [x for p in plans for x in p.pulled]
+    what = ", ".join(pulled) if one else count(len(pulled), "branch")
+    what = f"pulled {what}" if pulled else "nothing to pull"
+    if fetched:
+        print(f"Fetched {count(fetched, 'repo')}, {what}.")
+
+    stuck = [x if one else f"{p.label} {x}" for p in plans for x in p.stuck]
+    if stuck:
+        print(paint(fit(f"Not pulled: {', '.join(stuck)}.", WIDTH), "33"))
 
 
 # MARK: Execute
@@ -285,6 +400,11 @@ def execute(plans: list[Plan]) -> None:
             if rs.returncode != 0:
                 failed[(p.label, x.branch)] = first_line(rs.stderr) or "git branch -D failed"
 
+        for x in p.remotes:
+            rs = run(["git", "remote", "remove", x.name], cwd=p.repo, capture=True, check=False)
+            if rs.returncode != 0:
+                failed[(p.label, f"remote {x.name}")] = first_line(rs.stderr) or "git remote failed"
+
     with ThreadPoolExecutor(WORKERS) as pool:
         futures = {pool.submit(remove, *x): x for x in jobs}
         for done, fut in enumerate(as_completed(futures), 1):
@@ -301,10 +421,18 @@ def execute(plans: list[Plan]) -> None:
         err = fit(err, WIDTH - len(label) - len(branch) - 6)
         print(f"{paint(label, '1')}  {paint('=', '33')} {branch}  {paint(err, '33')}")
 
-    branches = sum(len(p.drops) for p in plans) - len(failed)
+    lost = sum(1 for _, x in failed if x.startswith("remote "))
+    branches = sum(len(p.drops) for p in plans) - len(failed) + lost
     trees = len(jobs) - sum(1 for p, x in jobs if (p.label, x.branch) in failed)
+    remotes = sum(len(p.remotes) for p in plans) - lost
     took = time.monotonic() - started
-    print(f"Deleted {count(branches, 'branch')} and {count(trees, 'worktree')} in {took:.1f}s.")
+    print(f"Deleted {amount(branches, trees, remotes)} in {took:.1f}s.")
+
+
+def amount(branches: int, trees: int, remotes: int) -> str:
+    parts = [(branches, "branch"), (trees, "worktree"), (remotes, "remote")]
+    parts = [count(n, word) for n, word in parts if n] or ["nothing"]
+    return " and ".join(filter(None, [", ".join(parts[:-1]), parts[-1]]))
 
 
 def main() -> None:
@@ -321,13 +449,14 @@ def main() -> None:
     show(plans)
 
     drops = [x for p in plans for x in p.drops]
-    if not drops:
+    remotes = sum(len(p.remotes) for p in plans)
+    if not drops and not remotes:
         print("Nothing to delete.")
         return
 
     trees = sum(1 for x in drops if x.path)
-    repos = sum(1 for p in plans if p.drops)
-    what = f"{count(len(drops), 'branch')} and {count(trees, 'worktree')} in {count(repos, 'repo')}"
+    repos = sum(1 for p in plans if p.drops or p.remotes)
+    what = f"{amount(len(drops), trees, remotes)} in {count(repos, 'repo')}"
     try:
         answer = input(f"\nDelete {what}? [y/N] ")
     except EOFError:
