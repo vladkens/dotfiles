@@ -35,11 +35,11 @@ language first (STYLES; none for other languages), once. Otherwise a quick revie
 instead when the quick one says DEEP, the delta touches a risky path or adds `unsafe`, or the code
 changed since the last deep review passed DEEP_LINES, as often as that happens. Codex reviews;
 when it can't (it fails, times out or gives no verdict: out of quota, say), Claude Code does in
-its place (`claude -p`, read-only); when neither can, the changes pass unreviewed, and the PR
-says so. State is kept per branch in <git common dir>/pr-gate/. One review, accept or skip of a
-branch runs at a time; a call meanwhile answers at once that one runs. The line on stderr that a
-quick or deep review starts tells the mod to answer the agent then and let the review run on in
-the background.
+its place with Fable (`claude -p --model fable`, read-only); when neither can, the changes pass
+unreviewed, and the PR says so. State is kept per branch in <git common dir>/pr-gate/. One review,
+accept or skip of a branch runs at a time; a call meanwhile answers at once that one runs. The line
+on stderr that a quick or deep review starts tells the mod to answer the agent then and let the
+review run on in the background.
 
 A session owns a branch when it pushed it or claimed it last (last one wins; subagents push for
 their parent session), for OWN_TTL after that; only its owner's Stop checks the branch's CI.
@@ -377,6 +377,8 @@ def claude(repo: Repo, prompt: str, effort: str) -> tuple[str | None, str]:
         "dontAsk",
         "--allowedTools",
         "Read Grep Glob Bash(git diff:*) Bash(git log:*) Bash(git show:*)",
+        "--model",
+        "fable",
         "--effort",
         effort,
         "--output-format",
