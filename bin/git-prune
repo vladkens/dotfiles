@@ -7,10 +7,12 @@
 # Deletes local branches whose GitHub PR is merged, with their worktrees: in the current repo, or,
 # outside a repo, in every repo below the current directory. It shows the plan and asks before
 # deleting. A branch with commits the PR lacks or a worktree with uncommitted changes is kept.
+# A worktree locked by a process that no longer runs is unlocked and removed.
 
 import json
 import os
 import re
+import shutil
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -25,6 +27,7 @@ WORKERS = 8
 
 LINKS = sys.stdout.isatty()
 COLOR = LINKS and "NO_COLOR" not in os.environ
+WIDTH = shutil.get_terminal_size().columns if LINKS else sys.maxsize
 
 
 # MARK: Output
@@ -47,6 +50,10 @@ def status(text: str) -> None:
 
 def count(n: int, word: str) -> str:
     return f"{n} {word}" if n == 1 else f"{n} {word}es" if word.endswith("ch") else f"{n} {word}s"
+
+
+def fit(text: str, width: int) -> str:
+    return text if len(text) <= width else text[: max(width - 1, 0)] + "…"
 
 
 def first_line(text: str) -> str:
@@ -78,6 +85,7 @@ class Drop:
     branch: str
     pr: dict
     path: Path | None
+    unlock: bool = False
 
 
 @dataclass
@@ -126,6 +134,17 @@ def find_repos(root: Path) -> list[Path]:
     return repos
 
 
+def stale(lock: str) -> bool:
+    # Claude Code locks agent worktrees with "(pid N start <ps lstart>)"
+    m = re.search(r"\(pid (\d+) start (.+)\)$", lock)
+    if not m:
+        return False
+
+    env = {**os.environ, "LC_ALL": "C"}
+    rs = run(["ps", "-o", "lstart=", "-p", m[1]], env=env, capture=True, check=False)
+    return rs.stdout.split() != m[2].split()
+
+
 def contains(repo: Path, head: str, tip: str) -> bool:
     # The PR head may be newer than the local branch, e.g. after "Update branch" on GitHub
     if head == tip:
@@ -164,13 +183,14 @@ def plan_repo(repo: Path, label: str, keep: set[str]) -> Plan:
 
         pr = next((x for x in prs[branch] if contains(repo, x["headRefOid"], tip)), None)
         if pr is None:
-            plan.rows.append(Keep(branch, prs[branch][0], "has commits not in the PR"))
+            plan.rows.append(Keep(branch, prs[branch][0], "unmerged commits"))
             continue
 
         tree = by_branch.get(branch)
-        if tree and tree.locked is not None:
-            reason = re.sub(r" \(pid (\d+) .*\)$", r" (pid \1)", tree.locked) or "no reason"
-            plan.rows.append(Keep(branch, pr, f"worktree locked: {reason}"))
+        unlock = tree is not None and tree.locked is not None and stale(tree.locked)
+        if tree and tree.locked is not None and not unlock:
+            reason = re.sub(r" agent-\w+ \(pid (\d+) .*\)$", r" (pid \1)", tree.locked)
+            plan.rows.append(Keep(branch, pr, f"locked: {reason or 'no reason'}"))
             continue
 
         if tree is None or tree.prunable:
@@ -182,7 +202,7 @@ def plan_repo(repo: Path, label: str, keep: set[str]) -> Plan:
             plan.rows.append(Keep(branch, pr, first_line(rs.stderr) or "uncommitted changes"))
             continue
 
-        plan.rows.append(Drop(branch, pr, tree.path))
+        plan.rows.append(Drop(branch, pr, tree.path, unlock))
 
     return plan
 
@@ -207,12 +227,15 @@ def scan(jobs: list[tuple[Path, str, set[str]]]) -> list[Plan]:
 
 def show(plans: list[Plan]) -> None:
     rows = [x for p in plans for x in p.rows]
-    bw = max((len(x.branch) for x in rows), default=0)
     pw = max((len(f"#{x.pr['number']}") for x in rows), default=0)
+    # Leave ~30 columns for the path or reason, shrinking long branch names first
+    bw = min(max((len(x.branch) for x in rows), default=0), max(WIDTH - pw - 38, 12))
+    rest = WIDTH - bw - pw - 8
 
     for p in plans:
         if p.error:
-            print(f"{paint(p.label, '1')}  {paint(f'skipped: {p.error}', '2')}")
+            error = fit(f"skipped: {p.error}", WIDTH - len(p.label) - 2)
+            print(f"{paint(p.label, '1')}  {paint(error, '2')}")
             continue
         if not p.rows:
             continue
@@ -221,13 +244,14 @@ def show(plans: list[Plan]) -> None:
         for x in p.rows:
             num = f"#{x.pr['number']}"
             pr = link(paint(num, "36"), x.pr["url"]) + " " * (pw - len(num))
+            branch = fit(x.branch, bw).ljust(bw)
             if isinstance(x, Keep):
-                branch, reason = paint(x.branch.ljust(bw), "2"), paint(x.reason, "33")
-                print(f"  {paint('=', '33')} {branch}  {pr}  {reason}")
+                reason = paint(fit(x.reason, rest), "33")
+                print(f"  {paint('=', '33')} {paint(branch, '2')}  {pr}  {reason}")
                 continue
 
-            where = link(short_path(x.path, p.repo), x.path.as_uri()) if x.path else ""
-            print(f"  {paint('-', '31')} {x.branch.ljust(bw)}  {pr}  {paint(where, '2')}".rstrip())
+            where = link(fit(short_path(x.path, p.repo), rest), x.path.as_uri()) if x.path else ""
+            print(f"  {paint('-', '31')} {branch}  {pr}  {paint(where, '2')}".rstrip())
 
 
 # MARK: Execute
@@ -239,6 +263,9 @@ def execute(plans: list[Plan]) -> None:
     failed: dict[tuple[str, str], str] = {}
 
     def remove(p: Plan, x: Drop) -> str | None:
+        if x.unlock:
+            run(["git", "worktree", "unlock", str(x.path)], cwd=p.repo, capture=True, check=False)
+
         # No --force: git refuses a worktree that changed since the plan
         cmd = ["git", "worktree", "remove", str(x.path)]
         rs = run(cmd, cwd=p.repo, capture=True, check=False)
@@ -271,6 +298,7 @@ def execute(plans: list[Plan]) -> None:
 
     status("")
     for (label, branch), err in sorted(failed.items()):
+        err = fit(err, WIDTH - len(label) - len(branch) - 6)
         print(f"{paint(label, '1')}  {paint('=', '33')} {branch}  {paint(err, '33')}")
 
     branches = sum(len(p.drops) for p in plans) - len(failed)
