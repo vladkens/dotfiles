@@ -1,6 +1,6 @@
 ## Layout
 
-Personal dotfiles and agent extensions shared across machines: app and system configs in `dotfiles/<app>/`, Claude and Codex config and extensions in `claude/` and `codex/`, instructions and skills shared by both in `agents/agents.md` and `agents/skills/`. Changes under `agents/`, `claude/` and `codex/` change global agent behavior.
+Personal dotfiles and agent extensions shared across machines: app and system configs in `dotfiles/<app>/`, Claude and Codex config and extensions in `claude/` and `codex/`, instructions and skills shared by both in `agents/AGENTS.md` and `agents/skills/`. Changes under `agents/`, `claude/` and `codex/` change global agent behavior.
 
 - Deploy everything through the modules in `config.py`: add each new config or tool to a module, link files via `files`, macOS settings via `defaults`, launchd jobs via `launchd`; never copy files in `setup`, and keep `setup` safe to repeat.
 

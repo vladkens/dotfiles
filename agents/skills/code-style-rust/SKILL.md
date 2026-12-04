@@ -8,7 +8,8 @@ description: Apply the user's established coding style to Rust code. Use when th
 - Follow the project's rustfmt settings; the usual defaults are `tab_spaces = 2`, `max_width = 100`, and `use_small_heuristics = "Max"`.
 - Use compact names supplied by domain or module context, such as `Config`, `Data`, `req`, `rep`, `dat`, and `cur`. Short closure parameters such as `x` or `e` are fine when their meaning is clear.
 - Keep the module layout shallow and related records, parsing, implementations, and helpers together; group peer integrations in their own modules.
-- Separate logical steps inside a function with one blank line, including after a statement-level `if`, `for`, `while`, `loop`, or `match` block before the next statement. rustfmt doesn't add these, so check them before every commit.
+- Separate logical steps inside a function with one blank line, including after a statement-level `if`, `for`, `while`, `loop`, or `match` block before the next statement. rustfmt doesn't add these; where the Makefile runs vladkens/lint, `make prepare` does, elsewhere check them before every commit.
+- Write the least code that does the task: no helpers, options, fallbacks or abstractions nobody asked for.
 
 ## Types and Logic
 
@@ -37,4 +38,4 @@ Keep the database in one file, as vladkens/ghstats `src/db_client.rs` does:
 ## Tests and Comments
 
 - Put unit tests beside the implementation in an inline `#[cfg(test)] mod tests`. Use direct assertions and tables or loops for repeated cases; keep file, database, or network fixtures close to the tests that need them.
-- Use `// MARK: ...` for groups in long cohesive files and brief comments with source/spec links, units, or protocol details.
+- Comments are one line: a source or spec link, a unit, a protocol detail. Code that needs a paragraph to explain gets simpler instead. Use `// MARK: ...` for groups in long cohesive files.

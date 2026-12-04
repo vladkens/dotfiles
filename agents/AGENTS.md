@@ -41,4 +41,5 @@ The user talks to you in a terminal, usually by voice dictation, and reads your 
 ## Conventions
 
 - Name scripts in kebab-case. Readme list items fit one line (~90 chars).
+- The agent instructions file is `AGENTS.md`: on Linux, tools do not find a lowercase `agents.md`. In a repo that still has `agents.md`, rename it and the links to it in the next PR (on macOS in two steps: `git mv agents.md tmp.md && git mv tmp.md AGENTS.md`).
 - Makefile line 1 is `.PHONY:` with the base targets that exist, in order `prepare check test build update clean`; project targets follow under their own `.PHONY:`.

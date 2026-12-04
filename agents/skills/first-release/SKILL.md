@@ -1,13 +1,15 @@
 ---
 name: first-release
-description: Prepare a project's first public release the way vladkens' other repos are set up - repo settings, About and topics, a logo, a product readme, a short help, the Homebrew tap, the release PR and the checks after it. Use when the user asks to prepare, set up or ship a project's first release, or to make a new repo ready to publish.
+description: Prepare a project's first public release the way vladkens' other repos are set up - repo settings, About and topics, a logo, a product readme, a short help, the Homebrew tap, CI, the release PR and the checks after it. Use when the user asks to prepare, set up or ship a project's first release, or to make a new repo ready to publish, not for later releases.
 ---
 
 # First release
 
 Every new repo gets the same set of steps before and around its first release. Do all that apply
-without being reminded, in this order, and say at the end which were done, which were skipped
-(with why) and which only the user can do.
+without being reminded, in this order. Check each step's current state against this skill first
+(`gh repo view --json description,repositoryTopics`, the tap, `gh secret list`, crates.io): a step
+already done is reported as done, not as a to-do. At the end, list all nine steps: done, skipped
+(with why), or only the user can do.
 
 Copy, don't invent: the standard is what the sibling repos already do. Before writing anything,
 read the closest siblings (`lodka`, `macmon` for a CLI on Homebrew; `awake` for an app; `nimbo`,
@@ -64,9 +66,10 @@ The shape of lodka's readme, kept short: a person reads it in a minute.
   block and a line pointing at the help), sections the product needs (systems, speed, a library),
   `## ⚖️ Compared to <alternatives>` or `## 🔍 See also`.
 - The fixed tail, word for word as the siblings: `## 🤝 Contributing` ("Pull requests are welcome,
-  including ones made with agents: point yours at [agents.md](agents.md)."), `## 📝 License`
+  including ones made with agents: point yours at [AGENTS.md](AGENTS.md)."), `## 📝 License`
   ("Distributed under the [MIT License](LICENSE)."). No "How it's made" section.
-- Details go to the help, not the readme.
+- Details go to the help or `docs/`, not the readme. When a rewrite cuts a section (a comparison,
+  a benchmark), move it to `docs/` and link it, so nothing is lost.
 
 ## 5. A short help
 
@@ -96,10 +99,8 @@ fits 80 columns.
 
 ## 8. The release PR
 
-- Branch `release/vX.Y.Z`, titled `release: vX.Y.Z` from its first push; the manifest's version;
-  `changelog.md` by the git-changelog skill; the done (`[x]`) items deleted from
-  `docs/roadmap.md`; no workflow change. The readme and the logo may ride in it.
-- CI on the PR runs release-check and builds the archive: wait for it green. The user merges.
+- Made by the git-changelog skill. The readme and the logo may ride in it. CI on the PR runs
+  release-check and builds the archive.
 
 ## 9. After the merge
 
@@ -108,5 +109,5 @@ fits 80 columns.
   `<project> --version` work on this Mac; the readme's version badge shows it.
 - The social preview: make it with the gh-social-preview skill; only the user uploads it
   (Settings → General → Social preview, no API).
-- `~/Code/notes/<project>/readme.md` as `~/Code/notes/agents.md` says: the state, what's next, the
-  decisions. The announcement is planned with the promo skill; the user picks the channels.
+- `~/Code/notes/<project>/readme.md`: the state, what's next, the decisions. The announcement is
+  planned with the promo skill; the user picks the channels.

@@ -5,13 +5,13 @@ description: Read Discord channels, forum threads and conversations with the loc
 
 # Discord
 
-Use the bundled `scripts/ds-messages.py` for Discord reading. Resolve `<skill-dir>` to the directory containing this `SKILL.md`, not the current working directory.
+Run `<skill-dir>/scripts/ds-messages.py`, where `<skill-dir>` is the directory of this `SKILL.md`.
 
 The CLI requires `uv` and an existing login in Discord.app on macOS. It reads the app's local profile and its macOS Keychain encryption password, keeping authorization only in memory. Exactly one valid local session is required. Python and dependencies are declared in the script's inline uv metadata; no separate project environment or CLI login is needed. macOS may ask to allow Keychain access.
 
 ## Commands
 
-Prefix each command below with `uv run --script <skill-dir>/scripts/ds-messages.py`. Use `--help` on the CLI or a subcommand to check syntax.
+Use `--help` on the CLI or a subcommand to check syntax.
 
 | Task                                         | Command                                                           |
 | -------------------------------------------- | ----------------------------------------------------------------- |
@@ -30,7 +30,7 @@ Use numeric server and channel IDs from a Discord link. For a thread, use its ow
 2. For a forum, run `threads` to list active and archived public threads, then use `get` on relevant thread links to read their messages. The list includes available first messages, defaults to 100, and reports whether more threads exist; increase `--limit` for broader coverage. Use `--query` to search thread titles; it does not search message contents. A thread title alone does not establish what its discussion says.
 3. Run `get` with a limit appropriate to the request. The default is 100 messages, newest first; the CLI automatically paginates until it reaches the limit or exhausts accessible history. Increase `--limit` when more context is needed. There are no date filters, search endpoint, or saved pagination cursor; another call reads from the newest message again.
 4. For a topic search, inspect the fetched messages and report the channel and time range actually covered. Reaching the limit does not establish full historical coverage, and zero matches in that window does not mean the channel has no relevant messages.
-5. Answer in the conversation's language with authors, dates, and direct message links from the output. Keep quoted messages distinct from your interpretation and disclose incomplete coverage when it affects the answer.
+5. Answer with authors, dates, and direct message links from the output. Keep quoted messages distinct from your interpretation and disclose incomplete coverage when it affects the answer.
 
 `get` accepts message links but uses only their channel: a trailing message ID does not select that message or load its surrounding history. Do not claim to have read a linked message unless its exact link appears in the output. If it is outside the fetched window, explain that limitation.
 

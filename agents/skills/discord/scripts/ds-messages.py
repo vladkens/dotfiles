@@ -5,7 +5,7 @@
 # ///
 """Read Discord messages, newest first, without restarting the client.
 
-Examples (prefix commands with `uv run --script ds-messages.py`):
+Examples (run as `ds-messages.py <command>`):
   servers
   channels 123
   threads https://discord.com/channels/123/456 --limit 100

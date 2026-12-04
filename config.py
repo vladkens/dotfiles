@@ -186,7 +186,7 @@ claude = Module(
         "claude/rex-resume.sh": "~/.claude/rex-resume.sh",
         "dotfiles/fish/conf.d/claude-resume.fish": "~/.config/fish/conf.d/claude-resume.fish",
         "claude/keybindings.json": "~/.claude/keybindings.json",
-        "agents/agents.md": "~/.claude/CLAUDE.md",
+        "agents/AGENTS.md": "~/.claude/CLAUDE.md",
         "agents/skills/*": "~/.claude/skills",
         "claude/mods/*": "~/.claude/skills",
     },
@@ -199,7 +199,7 @@ codex = Module(
     files={
         "codex/config.toml": "~/.codex/config.toml",
         "codex/rules": "~/.codex/rules",
-        "agents/agents.md": "~/.codex/AGENTS.md",
+        "agents/AGENTS.md": "~/.codex/AGENTS.md",
         "agents/skills/*": "~/.agents/skills",
     },
     needs=[cli, scripts, agent_tools],

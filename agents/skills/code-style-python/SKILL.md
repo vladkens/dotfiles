@@ -1,6 +1,6 @@
 ---
 name: code-style-python
-description: Apply the user's established coding style to Python code. Use when the user asks to implement, refactor, or review Python code in their personal style, not for generic Python guidance.
+description: Apply the user's established coding style to Python code. Use when the user asks to implement, refactor, or review Python code in their personal style, not for generic Python guidance or throwaway scratchpad scripts.
 ---
 
 ## Names and Structure
@@ -10,6 +10,7 @@ description: Apply the user's established coding style to Python code. Use when 
 - Keep packages shallow and related records, transformations, and helpers together. A helper for one workflow can stay nested in it.
 - Follow the module's public/internal naming distinction; do not automatically prefix every helper or field with `_`.
 - Leave a blank line after a completed block of checks before the following code.
+- Write the least code that does the task: no helpers, options, fallbacks or abstractions nobody asked for.
 
 ## Types and Logic
 
@@ -28,5 +29,5 @@ description: Apply the user's established coding style to Python code. Use when 
 
 ## Tests and Comments
 
-- Write pytest tests as functions with direct assertions. Use `parametrize` for cases and fixtures or local helpers for shared setup.
-- Keep comments brief: source/API links, units, and non-obvious behavior. Use `# MARK: ...` to separate groups in long cohesive files.
+- Write pytest tests as functions with direct assertions. Use `parametrize` for cases and for variants such as two backends, not a copy per variant, and fixtures or local helpers for shared setup.
+- Comments are one line: a source or API link, a unit, non-obvious behavior. Code that needs a paragraph to explain gets simpler instead. Use `# MARK: ...` to separate groups in long cohesive files.

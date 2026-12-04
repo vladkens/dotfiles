@@ -5,7 +5,7 @@
 # ///
 """Read Telegram channels and post comments from a single-file CLI.
 
-Examples (prefix commands with `uv run --script tg-cli.py`):
+Examples (run as `tg-cli.py <command>`):
   auth status
   feed --json                         Posts from subscriptions in the last 24 hours.
   feed --since 2026-10-01 --json        Posts from subscriptions since a given date.

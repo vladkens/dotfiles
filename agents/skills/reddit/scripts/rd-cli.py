@@ -5,7 +5,7 @@
 # ///
 """Read Reddit listings, posts with comments, search results and rules as Markdown.
 
-Examples (prefix commands with `uv run --script rd-cli.py`):
+Examples (run as `rd-cli.py <command>`):
   auth
   feed --limit 50
   sub speechtech --sort top --time month --limit 50

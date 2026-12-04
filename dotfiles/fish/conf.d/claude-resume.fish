@@ -20,5 +20,7 @@ function __claude_rex_resume --on-event fish_prompt
     test -f $__claude_rex_record; or return
     set -l record (cat $__claude_rex_record)
     rm -f $__claude_rex_record
-    cd $record[2]; and claude --resume $record[1]
+    # --resume finds a session from any folder; if the recorded one is gone, stay where Rex restored
+    test -d $record[2]; and cd $record[2]
+    claude --resume $record[1]
 end
