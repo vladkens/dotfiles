@@ -61,6 +61,7 @@ REPOS = {
     "ghstats": ["test"],
     "apigen-ts": [],  # matrix
     "url-normalize": [],  # matrix
+    "ecloop": [],  # CI runs only when code changes
     "actions": ["blocks", "macos", "npm-build", "npm-publish", "py-build", "py-publish"],
 }
 
